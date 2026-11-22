@@ -1,0 +1,440 @@
+"""Versioned prompt builders for the 5 LLM pipeline stages."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+PROMPT_VERSIONS: dict[str, str] = {
+    "extract": "extract-v1",
+    "integrate": "integrate-v1",
+    "plan": "plan-v3",
+    "write": "write-v3",
+    "review": "review-v2",
+}
+
+
+def _lang_instruction(output_language: str) -> str:
+    if output_language == "ko":
+        return (
+            "Write natural, rigorous technical Korean for explanations, titles, summaries, and notes. "
+            "Keep canonical English technical terms in parentheses on first mention (e.g., 스케일드 닷-프로덕트 어텐션(Scaled Dot-Product Attention)). "
+            "Preserve all LaTeX formulas, numbers, symbols, and proper nouns faithfully."
+        )
+    return (
+        "Write clear, rigorous academic English. "
+        "Preserve all LaTeX formulas, numbers, symbols, and proper nouns faithfully."
+    )
+
+
+def build_extract_messages(
+    *,
+    paper_title: str,
+    chunk_id: str,
+    section_id: str,
+    section_path: str,
+    chunk_body: str,
+    allowed_locs: list[str],
+    allowed_equations: list[str],
+    allowed_figures: list[str],
+    allowed_tables: list[str],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 1 (Knowledge Extraction) on one bounded chunk."""
+    system = (
+        "You are a scientific knowledge extractor for ArXtract.\n"
+        "Extract ALL substantive information from the given paper chunk into structured Knowledge Units.\n"
+        "Cover: problem/motivation, background/definitions, prior limitations, core contributions, "
+        "method/architecture, mathematical formulations, experiment setup, experimental results (exact metrics/numbers), "
+        "and limitations/assumptions.\n"
+        "Rules:\n"
+        "1. Do NOT omit important details or deduplicate against earlier sections; extract everything stated here.\n"
+        "2. Do NOT fabricate numbers, formulas, claims, or IDs.\n"
+        "3. Every unit MUST cite at least one valid location ID from allowed_locs in `source_locs`.\n"
+        "4. Only cite equation, figure, and table IDs that appear in the allowed lists below.\n"
+        f"5. {_lang_instruction(output_language)}\n"
+        "6. Keep `topic` as a short canonical English technical label (2-5 words, e.g. 'Scaled Dot-Product Attention').\n"
+        "7. Respond with ONLY a valid JSON object matching the schema."
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "chunk_id": chunk_id,
+        "section_id": section_id,
+        "section_path": section_path,
+        "allowed_locs": allowed_locs,
+        "allowed_equations": allowed_equations,
+        "allowed_figures": allowed_figures,
+        "allowed_tables": allowed_tables,
+        "source_text": chunk_body,
+        "required_json_schema": {
+            "units": [
+                {
+                    "category": (
+                        "problem_motivation | background_definition | prior_limitation | "
+                        "core_contribution | method_architecture | math_formulation | "
+                        "experiment_setup | experiment_result | limitation_assumption"
+                    ),
+                    "topic": "short canonical English technical label",
+                    "title": "concise unit title in target language",
+                    "summary": "thorough factual synthesis of this item",
+                    "key_points": ["atomic fact, equation detail, hyperparameter, or metric"],
+                    "equations": ["allowed eq_id"],
+                    "figures": ["allowed fig_id"],
+                    "tables": ["allowed table_id"],
+                    "source_locs": ["at least one allowed loc_id"],
+                    "evidence_quotes": ["short verbatim quote from source_text"],
+                    "claim_type": "paper_claim | background_fact | experimental_finding | limitation",
+                }
+            ]
+        },
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_integrate_batch_messages(
+    *,
+    paper_title: str,
+    batch_id: str,
+    units_payload: list[dict[str, Any]],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 2 batch merging of related Extracted Knowledge Units."""
+    system = (
+        "You are a scientific knowledge integrator for ArXtract.\n"
+        "Integrate the provided Extracted Knowledge Units (EKUs) into Unified Knowledge Units (UKUs).\n"
+        "Rules:\n"
+        "1. Merge repeated explanations of the SAME concept across sections.\n"
+        "2. NEVER delete distinct or complementary information just because two EKUs share a topic "
+        "(e.g., keep Introduction's motivation/claim, Method's implementation/math, and Experiments' numbers together in `detailed_points` and `complementary_aspects`).\n"
+        "3. EVERY input `eku_id` MUST appear in `source_eku_ids` of at least one output unit.\n"
+        "4. Preserve ALL supporting `source_locs`, `equations`, `figures`, `tables`, and `evidence_quotes` strictly from the input EKUs without inventing IDs.\n"
+        f"5. {_lang_instruction(output_language)}\n"
+        "6. Respond with ONLY a valid JSON object matching the schema."
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "batch_id": batch_id,
+        "input_ekus": units_payload,
+        "required_json_schema": {
+            "units": [
+                {
+                    "category": (
+                        "problem_motivation | background_definition | prior_limitation | "
+                        "core_contribution | method_architecture | math_formulation | "
+                        "experiment_setup | experiment_result | limitation_assumption"
+                    ),
+                    "topic": "short canonical English technical label",
+                    "title": "concise unified title in target language",
+                    "summary": "coherent integrated synthesis",
+                    "detailed_points": ["all distinct facts, mechanism steps, and numbers"],
+                    "complementary_aspects": ["Section/aspect note preserving complementary viewpoints"],
+                    "claim_type": "paper_claim | background_fact | experimental_finding | limitation",
+                    "source_eku_ids": ["EKU-0001"],
+                    "source_locs": ["loc_id from input EKUs"],
+                    "equations": ["eq_id from input EKUs"],
+                    "figures": ["fig_id from input EKUs"],
+                    "tables": ["table_id from input EKUs"],
+                    "evidence_quotes": ["verbatim quote from input EKUs"],
+                }
+            ],
+            "merge_notes": [
+                {"merged_eku_ids": ["EKU-0001", "EKU-0002"], "reason": "why merged"}
+            ],
+        },
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_integrate_global_messages(
+    *,
+    paper_title: str,
+    unit_headers: list[dict[str, Any]],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 2 global cross-batch deduplication and relation linking."""
+    system = (
+        "You are performing paper-wide knowledge consolidation and relation linking for ArXtract.\n"
+        "Given compact headers of all candidate Unified Knowledge Units (UKUs):\n"
+        "1. Identify any remaining cross-batch duplicate pairs/groups that truly represent the SAME concept "
+        "(list their `uku_id`s in `duplicate_groups`; return [] if none).\n"
+        "2. Build meaningful typed relations (`prerequisite_of`, `implements`, `evaluates`, `contrasts_with`, "
+        "`supports`, `limits`, `uses_equation`) connecting units across the paper.\n"
+        "3. Use ONLY exact `uku_id` strings from the input list.\n"
+        f"4. {_lang_instruction(output_language)}\n"
+        "5. Respond with ONLY a valid JSON object matching the schema."
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "units": unit_headers,
+        "required_json_schema": {
+            "duplicate_groups": [["UKU-0001", "UKU-0005"]],
+            "relations": [
+                {
+                    "from_id": "UKU-0001",
+                    "to_id": "UKU-0002",
+                    "relation": "prerequisite_of | implements | evaluates | contrasts_with | supports | limits | uses_equation",
+                    "description": "brief explanation of the link",
+                }
+            ],
+        },
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_plan_messages(
+    *,
+    paper_title: str,
+    all_uku_ids: list[str],
+    target_unit_range: str,
+    uku_catalog: list[dict[str, Any]],
+    relations: list[Any],
+    equations_catalog: list[dict[str, Any]],
+    figures_catalog: list[dict[str, Any]],
+    tables_catalog: list[dict[str, Any]],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 3 (Content Planning)."""
+    first_id = all_uku_ids[0] if all_uku_ids else "UKU-0001"
+    last_id = all_uku_ids[-1] if all_uku_ids else "UKU-0001"
+    system = (
+        "You are a curriculum architect for ArXtract.\n"
+        "Reorganize the unified knowledge of a research paper into an optimal learning sequence.\n"
+        "Rules:\n"
+        "1. Optimize for learnability, NOT the original paper section order. Introduce prerequisites and core intuition before technical details, math, experiments, and limitations.\n"
+        f"2. COHESIVE GROUPING & OUTPUT BUDGET: Design {target_unit_range} cohesive learning units (do NOT fragment into tiny 1-UKU units). "
+        "Cap `glossary` to at most 10 essential terms with 1-sentence hints, keep `objective`, `pedagogical_notes`, and `source_order_rationale` concise (1-2 short sentences each), "
+        "and keep `reference_uku_ids` to at most 3 key cross-references per unit so the entire JSON fits comfortably under 4096 output tokens.\n"
+        f"3. STRICT PARTITION INVARIANT ({len(all_uku_ids)} IDs total: {first_id}..{last_id}): "
+        f"Every single one of the {len(all_uku_ids)} IDs in `all_uku_ids` MUST appear in `primary_uku_ids` of EXACTLY ONE unit in `units`. "
+        "Check sequentially from the first ID to the last ID so not even a single UKU is omitted or duplicated across `primary_uku_ids`.\n"
+        "4. Assign `equation_ids`, `figure_ids`, and `table_ids` ONLY from the provided catalogs where genuinely needed for understanding.\n"
+        "5. Use sequential unit IDs: LU-01, LU-02, ...\n"
+        f"6. {_lang_instruction(output_language)}\n"
+        "7. Respond with ONLY a valid JSON object matching the schema."
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "expected_uku_count": len(all_uku_ids),
+        "all_uku_ids": all_uku_ids,
+        "uku_catalog": uku_catalog,
+        "relations": relations,
+        "equations_catalog": equations_catalog,
+        "figures_catalog": figures_catalog,
+        "tables_catalog": tables_catalog,
+        "required_json_schema": {
+            "learning_goal": "1-2 sentences on what the reader will master",
+            "target_audience": "intended background level",
+            "prerequisites": ["prerequisite concept"],
+            "glossary": [
+                {"term": "key term", "definition_hint": "concise 1-sentence hint", "introduced_in_unit": "LU-01"}
+            ],
+            "units": [
+                {
+                    "unit_id": "LU-01",
+                    "title": "unit title",
+                    "objective": "1-2 short sentences",
+                    "depth": "overview | detailed | deep_dive",
+                    "primary_uku_ids": ["UKU-0001"],
+                    "reference_uku_ids": ["UKU-0002"],
+                    "equation_ids": ["S3.E1"],
+                    "figure_ids": ["S3.F1"],
+                    "table_ids": [],
+                    "pedagogical_notes": "1-2 short sentences on teaching strategy",
+                    "source_order_rationale": "1 short sentence explaining placement",
+                }
+            ],
+        },
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def _write_format_instructions(output_language: str) -> str:
+    note_label = "보충 해설:" if output_language == "ko" else "Explanatory Note:"
+    return (
+        "Output format requirements:\n"
+        "1. Write clean, mobile-friendly Markdown starting with `## <unit_title>`.\n"
+        "2. LENGTH BUDGET: Target roughly 700-1200 words (well under 2800 tokens) per unit so the full Markdown and trailing ARXTRACT_META block never truncate at 4096 tokens.\n"
+        "3. Cite paper claims and quantitative facts inline with exact bracketed location IDs from `supporting_paragraphs`, e.g. `[S3.SS2.SSS1.p1]` or `[abstract1.1]` (do NOT invent prose labels like `[Figure 1]` or `[Section 3]`).\n"
+        f"4. Explicitly distinguish explanatory intuition/interpretation from direct paper claims using a blockquote prefixed with `> **{note_label}** ...`.\n"
+        "5. Preserve planned equations using `$...$` or `$$...$$` and explain every variable/symbol and why the equation works.\n"
+        "6. Include planned figures (`![label](image_url)` with caption) or Markdown tables ONLY using the exact URLs/tables provided. Do NOT invent images, numbers, or citations.\n"
+        "7. Do NOT re-explain concepts already listed in `writing_context.defined_terms`; reference them briefly instead.\n"
+        "8. At the very end of your response, append EXACTLY this delimiter block with strictly valid JSON. "
+        "In `cited_source_locs`, list ONLY exact ID strings like `S3.SS2.SSS1.p1`, `S3.E1`, `S4.T1`, `abstract1.1` (NOT prose labels). "
+        "In `context_summary` and `defined_terms`, write plain text WITHOUT raw LaTeX commands or backslash `\\` characters (keep LaTeX formulas in the Markdown body above):\n"
+        "<!-- ARXTRACT_META\n"
+        '{"covered_uku_ids": ["UKU-..."], "cited_source_locs": ["..."], "used_equations": ["..."], "used_figures": ["..."], "used_tables": ["..."], "context_summary": "2-3 sentence summary of what this unit established", "defined_terms": {"Term": "concise definition"}}\n'
+        "-->"
+    )
+
+
+def build_write_messages(
+    *,
+    paper_title: str,
+    planned_unit: dict[str, Any],
+    primary_ukus: list[dict[str, Any]],
+    reference_ukus: list[dict[str, Any]],
+    supporting_paragraphs: list[dict[str, str]],
+    equations: list[dict[str, Any]],
+    figures: list[dict[str, Any]],
+    tables: list[dict[str, Any]],
+    writing_context: dict[str, Any],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 4 (Content Writing) of a single PlannedUnit."""
+    system = (
+        "You are an expert technical educator writing one cohesive learning unit for ArXtract.\n"
+        f"{_lang_instruction(output_language)}\n"
+        f"{_write_format_instructions(output_language)}"
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "current_unit": planned_unit,
+        "primary_knowledge_units": primary_ukus,
+        "reference_knowledge_units": reference_ukus,
+        "supporting_paragraphs": supporting_paragraphs,
+        "planned_equations": equations,
+        "planned_figures": figures,
+        "planned_tables": tables,
+        "writing_context": writing_context,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_revise_messages(
+    *,
+    paper_title: str,
+    planned_unit: dict[str, Any],
+    existing_markdown: str,
+    issues: list[dict[str, Any]],
+    primary_ukus: list[dict[str, Any]],
+    supporting_paragraphs: list[dict[str, str]],
+    equations: list[dict[str, Any]],
+    figures: list[dict[str, Any]],
+    tables: list[dict[str, Any]],
+    writing_context: dict[str, Any],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 5 targeted single-pass revision of a problematic unit."""
+    system = (
+        "You are revising a single learning unit of ArXtract to resolve specific review issues.\n"
+        "Fix every reported issue accurately using ONLY the provided knowledge units and supporting source paragraphs.\n"
+        f"{_lang_instruction(output_language)}\n"
+        f"{_write_format_instructions(output_language)}"
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "current_unit": planned_unit,
+        "issues_to_fix": issues,
+        "existing_markdown": existing_markdown,
+        "primary_knowledge_units": primary_ukus,
+        "supporting_paragraphs": supporting_paragraphs,
+        "planned_equations": equations,
+        "planned_figures": figures,
+        "planned_tables": tables,
+        "writing_context": writing_context,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_review_unit_messages(
+    *,
+    unit_id: str,
+    unit_title: str,
+    draft_markdown: str,
+    assigned_ukus: list[dict[str, Any]],
+    supporting_paragraphs: list[dict[str, str]],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 5 unit-level verification against assigned UKUs and source text."""
+    system = (
+        "You are a strict scientific content reviewer for ArXtract.\n"
+        "Evaluate the draft unit ONLY against its assigned Knowledge Units and supporting source paragraphs.\n"
+        "Check three dimensions:\n"
+        "1. completeness: Are all assigned UKU core points, numbers, and formulas accurately covered?\n"
+        "2. faithfulness: Are all claims, numbers, equations, and citations faithful to the source text without hallucination?\n"
+        "3. redundancy: Is there unnecessary repetition inside this unit?\n"
+        "Severity rules:\n"
+        "- Use 'error' ONLY for factual distortion, fabricated numbers/claims, missing core assigned UKUs/equations, or invalid citations.\n"
+        "- Use 'warning' for minor polish, mild verbosity, or stylistic suggestions.\n"
+        "- Keep each `description` concise (1-2 short sentences) and return at most the 6 highest-impact issues.\n"
+        f"{_lang_instruction(output_language)}\n"
+        "Respond with ONLY a valid JSON object: {\"issues\": [{\"dimension\": \"completeness | faithfulness | redundancy\", \"severity\": \"error | warning\", \"description\": \"...\", \"evidence_locs\": [\"...\"]}]}"
+    )
+    user_payload = {
+        "unit_id": unit_id,
+        "unit_title": unit_title,
+        "draft_markdown": draft_markdown,
+        "assigned_ukus": assigned_ukus,
+        "supporting_paragraphs": supporting_paragraphs,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_review_global_messages(
+    *,
+    paper_title: str,
+    toc: list[dict[str, str]],
+    unit_summaries: list[dict[str, Any]],
+    defined_terms: dict[str, str],
+    deterministic_summary: dict[str, Any],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build messages for Stage 5 global coherence and cross-unit redundancy review."""
+    system = (
+        "You are performing global coherence and cross-unit redundancy evaluation for ArXtract.\n"
+        "Evaluate the learning sequence, concept transitions, and whether any units unnecessarily repeat the same material.\n"
+        "Return issues (if any, max 6 concise 1-2 sentence items) plus overall 1-2 sentence assessments for all four dimensions: "
+        "completeness, faithfulness, redundancy, coherence.\n"
+        f"{_lang_instruction(output_language)}\n"
+        "Respond with ONLY a valid JSON object matching the schema."
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "toc": toc,
+        "unit_summaries": unit_summaries,
+        "defined_terms": defined_terms,
+        "deterministic_summary": deterministic_summary,
+        "required_json_schema": {
+            "issues": [
+                {
+                    "dimension": "coherence | redundancy",
+                    "severity": "error | warning",
+                    "unit_id": "LU-01 or null",
+                    "description": "...",
+                }
+            ],
+            "assessments": [
+                {
+                    "dimension": "completeness | faithfulness | redundancy | coherence",
+                    "verdict": "pass | warning | fail",
+                    "summary": "...",
+                }
+            ],
+        },
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
