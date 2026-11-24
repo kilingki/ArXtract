@@ -85,6 +85,7 @@ class PaperStore:
         self.content_dir = self.paper_dir / "content"
         self.drafts_dir = self.content_dir / "drafts"
         self.review_dir = self.paper_dir / "review"
+        self.assets_dir = self.paper_dir / "assets"
 
         self.manifest_path = self.paper_dir / "manifest.json"
         self.raw_html_path = self.source_dir / "raw.html"
@@ -93,6 +94,8 @@ class PaperStore:
         self.unified_path = self.knowledge_dir / "unified.json"
         self.plan_path = self.content_dir / "plan.json"
         self.final_markdown_path = self.content_dir / "final.md"
+        self.export_pdf_path = self.content_dir / "export.pdf"
+        self.export_pdf_hash_path = self.content_dir / "export.pdf.sha256"
         self.review_report_path = self.review_dir / "report.json"
 
     def ensure_dirs(self) -> None:
@@ -168,6 +171,8 @@ class PaperStore:
                 for draft_file in self.drafts_dir.glob("*.json"):
                     draft_file.unlink(missing_ok=True)
             self.final_markdown_path.unlink(missing_ok=True)
+            self.export_pdf_path.unlink(missing_ok=True)
+            self.export_pdf_hash_path.unlink(missing_ok=True)
         elif stage_name == "review":
             self.review_report_path.unlink(missing_ok=True)
 
@@ -259,10 +264,34 @@ class PaperStore:
 
     def save_final_markdown(self, markdown: str) -> Path:
         _atomic_write_text(self.final_markdown_path, markdown)
+        self.export_pdf_path.unlink(missing_ok=True)
+        self.export_pdf_hash_path.unlink(missing_ok=True)
         return self.final_markdown_path
 
     def load_final_markdown(self) -> str:
         return self.final_markdown_path.read_text(encoding="utf-8")
+
+    def asset_path(self, filename: str) -> Path:
+        _validate_safe_segment(filename, "asset filename")
+        return self.assets_dir / filename
+
+    def save_asset_bytes(self, filename: str, data: bytes) -> Path:
+        path = self.asset_path(filename)
+        _atomic_write_bytes(path, data)
+        return path
+
+    def save_export_pdf(self, pdf_bytes: bytes, content_hash: str) -> Path:
+        _atomic_write_bytes(self.export_pdf_path, pdf_bytes)
+        _atomic_write_text(self.export_pdf_hash_path, content_hash + "\n")
+        return self.export_pdf_path
+
+    def load_cached_export_pdf(self, expected_hash: str) -> bytes | None:
+        if not (self.export_pdf_path.is_file() and self.export_pdf_hash_path.is_file()):
+            return None
+        stored_hash = self.export_pdf_hash_path.read_text(encoding="utf-8").strip()
+        if stored_hash != expected_hash:
+            return None
+        return self.export_pdf_path.read_bytes()
 
     def save_review_report(self, report: ReviewReport) -> Path:
         _atomic_write_json(self.review_report_path, report.model_dump(mode="json"))

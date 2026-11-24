@@ -1,4 +1,15 @@
-.venv/
+# Private paper artifacts, design docs, and local working notes
+/data/
+/docs/
+/local/
+
+# Environment configuration & secrets
+.env
+.env.*
+!.env.example
+
+# Python environments, build artifacts, and caches
+/.venv/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -6,6 +17,10 @@ __pycache__/
 .eggs/
 build/
 dist/
-.env
-data/
 .pytest_cache/
+.ruff_cache/
+
+# Logs and OS metadata
+*.log
+.DS_Store
+Thumbs.db

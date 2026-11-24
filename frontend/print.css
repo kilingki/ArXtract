@@ -1,0 +1,123 @@
+@page {
+  size: A4;
+  margin: 16mm 14mm 18mm 14mm;
+}
+
+body.print-mode {
+  background: #ffffff;
+  color: #111827;
+  font-family: "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
+  font-size: 9.8pt;
+  line-height: 1.65;
+}
+
+.print-mode .reader-main {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.print-mode .paper-hero {
+  border: 0;
+  border-bottom: 2px solid #1b365d;
+  border-radius: 0;
+  padding: 0 0 0.75rem 0;
+  margin-bottom: 1rem;
+}
+
+.print-mode .paper-title {
+  font-size: 18pt;
+  margin: 0.25rem 0 0.35rem;
+}
+
+.print-mode .paper-authors {
+  font-size: 9pt;
+}
+
+.print-mode .paper-article {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: #ffffff;
+}
+
+.print-mode .paper-article h2 {
+  font-size: 13pt;
+  margin: 1.35rem 0 0.5rem;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.print-mode .paper-article h3 {
+  font-size: 11pt;
+  margin: 1rem 0 0.4rem;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.print-mode .paper-article h4 {
+  font-size: 10pt;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.print-mode .math-display,
+.print-mode .katex-display {
+  overflow: visible;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.print-mode .table-wrap {
+  overflow: visible;
+  border-radius: 0.25rem;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.print-mode .paper-article table {
+  font-size: 8.2pt;
+}
+
+.print-mode .paper-article thead {
+  display: table-header-group;
+}
+
+.print-mode .paper-article tr {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.print-mode .paper-article img {
+  max-height: 115mm;
+  width: auto;
+  max-width: 100%;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.print-mode .paper-article blockquote,
+.print-mode .paper-article blockquote.callout-note {
+  break-inside: avoid;
+  page-break-inside: avoid;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.print-mode .review-badge,
+.print-mode .arxiv-pill,
+.print-mode .paper-article thead th {
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.print-mode .loc-ref-print {
+  font-size: 7.8pt;
+  color: #4b5f7a;
+  font-weight: 500;
+}
+
+.print-mode a {
+  color: #1b365d;
+  text-decoration: none;
+}

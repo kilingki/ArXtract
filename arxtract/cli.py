@@ -45,6 +45,11 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("--stage", choices=STAGE_ORDER, default="review", help="Stage artifact to display")
     inspect_p.add_argument("--data-dir", type=Path, default=None, help="Override data directory")
 
+    serve_p = sub.add_parser("serve", help="Start the local PWA web server for reading and exporting papers")
+    serve_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    serve_p.add_argument("--port", type=int, default=8110, help="Bind port (default: 8110)")
+    serve_p.add_argument("--data-dir", type=Path, default=None, help="Override data directory")
+
     return parser
 
 
@@ -131,6 +136,18 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from arxtract.web.app import create_app
+
+    config = AppConfig.from_env()
+    data_dir = args.data_dir if args.data_dir is not None else config.data_dir
+    app = create_app(data_dir=data_dir)
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -141,6 +158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_status(args)
         if args.command == "inspect":
             return _cmd_inspect(args)
+        if args.command == "serve":
+            return _cmd_serve(args)
         parser.error(f"Unknown command: {args.command}")
         return 2
     except (StageExecutionError, ArxivInputError, FileNotFoundError, ValueError, RuntimeError) as exc:

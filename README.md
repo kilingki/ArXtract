@@ -7,7 +7,7 @@
 - **분할 추출 → 전역 통합 → 학습 최적화 집필**: 논문 절 단위로 지식을 누락 없이 추출한 뒤, 여러 절에 흩어진 동일/보완 정보를 통합하고 학습에 적합한 순서로 재구성한다.
 - **원문 추적성(Provenance)**: 모든 Knowledge Unit과 최종 학습 노트의 설명은 `StructuredPaper`의 위치 식별자(`loc_id`)와 연결된다.
 - **최소한의 파일 기반 구조**: 별도 DB나 Agent Framework 없이 `data/papers/<paper_id>/` 아래 단계별 JSON/Markdown 산출물을 저장하고 무효화·재실행을 관리한다.
-- **초기 제외 범위**: PDF Fallback, PWA 프론트엔드, DB, 인증, 복수 논문 비교, 자동 이미지 생성은 포함하지 않는다.
+- **초기 제외 범위**: PDF Fallback, DB, 인증, 복수 논문 비교, 자동 이미지 생성은 포함하지 않는다.
 
 ## 파이프라인 단계
 
@@ -22,20 +22,30 @@
 
 ```text
 arxtract/
-├── cli.py           # CLI 엔트리포인트 (run, status, inspect)
+├── cli.py           # CLI 엔트리포인트 (run, status, inspect, serve)
 ├── config.py        # 환경변수 기반 설정 (AppConfig)
 ├── schemas.py       # Pydantic v2 단계별 입출력 스키마 및 매니페스트
-├── storage.py       # 원자적 파일 저장 및 하위 산출물 무효화
+├── storage.py       # 원자적 파일 저장, 자산·PDF 캐시, 하위 산출물 무효화
 ├── llm.py           # InferSwap / OpenAI-compatible HTTP 클라이언트
 ├── arxiv_html.py    # arXiv URL 파싱, HTML Fetch, LaTeXML 파서
 ├── prompts.py       # 버전 관리되는 5단계 프롬프트
 ├── pipeline.py      # 5단계 오케스트레이터
-└── stages/
-    ├── extract.py
-    ├── integrate.py
-    ├── plan.py
-    ├── write.py
-    └── review.py
+├── stages/
+│   ├── extract.py
+│   ├── integrate.py
+│   ├── plan.py
+│   ├── write.py
+│   └── review.py
+└── web/
+    ├── __main__.py  # python -m arxtract.web 엔트리포인트
+    ├── app.py       # FastAPI PWA 서버 및 내보내기 API
+    └── services/
+        ├── library.py
+        ├── assets.py
+        ├── render.py
+        └── pdf.py
+
+frontend/            # 빌드 없는 모바일 우선 PWA 정적 자산 (KaTeX 포함)
 ```
 
 ## 로컬 인프라 연동 기준
@@ -58,7 +68,22 @@ uv run --locked arxtract run 1706.03762 --from-stage plan --force
 # 상태 및 산출물 확인
 uv run --locked arxtract status 1706.03762
 uv run --locked arxtract inspect 1706.03762 --stage review
+
+# 로컬 웹 리더 및 PWA 서버 실행 (기본 127.0.0.1:8110)
+# 서버 측 PDF 생성을 쓰려면 최초 1회 Chromium 설치 필요: uv run --locked playwright install chromium
+uv run --locked arxtract serve
 ```
+
+### 모바일(갤럭시)에서 Tailscale PWA로 열람하기
+
+기본 443 포트를 사용하는 다른 서비스와 충돌하지 않도록 별도 HTTPS 포트(예: `8443`)를 사용합니다.
+
+```powershell
+tailscale serve --bg --https=8443 http://127.0.0.1:8110
+tailscale serve status
+```
+
+갤럭시 Chrome에서 `https://<tailnet-host>:8443` 접속 후 **홈 화면에 추가 → 설치**로 PWA를 설치합니다.
 
 ## 테스트
 

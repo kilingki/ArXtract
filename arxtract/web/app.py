@@ -1,0 +1,198 @@
+"""FastAPI application for the ArXtract local PWA reader and exporter."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from arxtract.web.services.assets import (
+    AssetFetcher,
+    AssetNotFoundError,
+    AssetService,
+    InvalidAssetNameError,
+    collect_image_urls,
+)
+from arxtract.web.services.library import (
+    InvalidIdentifierError,
+    PaperLibrary,
+    PaperNotFoundError,
+    PaperNotReadyError,
+    SourceLocNotFoundError,
+)
+from arxtract.web.services.pdf import (
+    PdfExportService,
+    PdfRenderer,
+    PdfRendererUnavailableError,
+    PdfRenderError,
+)
+from arxtract.web.services.render import render_offline_html, render_reader_html
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_FRONTEND_DIR = ROOT_DIR / "frontend"
+DEFAULT_DATA_DIR = ROOT_DIR / "data"
+PRIVATE_HEADERS = {"Cache-Control": "no-store"}
+
+_ERROR_MAP: dict[type[Exception], tuple[int, str]] = {
+    InvalidIdentifierError: (400, "invalid_identifier"),
+    InvalidAssetNameError: (400, "invalid_asset_name"),
+    PaperNotFoundError: (404, "paper_not_found"),
+    SourceLocNotFoundError: (404, "source_loc_not_found"),
+    AssetNotFoundError: (404, "asset_not_found"),
+    PaperNotReadyError: (409, "paper_not_ready"),
+    PdfRendererUnavailableError: (503, "pdf_renderer_unavailable"),
+    PdfRenderError: (500, "pdf_render_error"),
+}
+
+
+async def _handle_domain_error(_request: Request, exc: Exception) -> JSONResponse:
+    status, code = _ERROR_MAP[type(exc)]
+    return JSONResponse({"detail": code}, status_code=status, headers=PRIVATE_HEADERS)
+
+
+def _safe_title_stem(title: str, paper_id: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', "-", title).strip()
+    return cleaned[:80] if cleaned else paper_id
+
+
+def _download_headers(fallback_name: str, utf8_name: str) -> dict[str, str]:
+    encoded = quote(utf8_name, safe="")
+    return {
+        **PRIVATE_HEADERS,
+        "Content-Disposition": f"attachment; filename={fallback_name}; filename*=UTF-8''{encoded}",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+
+def create_app(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    *,
+    frontend_dir: Path = DEFAULT_FRONTEND_DIR,
+    asset_fetcher: AssetFetcher | None = None,
+    pdf_renderer: PdfRenderer | None = None,
+) -> FastAPI:
+    """Create configured FastAPI app serving the PWA UI and paper exports."""
+    resolved_data = Path(data_dir)
+    resolved_frontend = Path(frontend_dir)
+
+    library = PaperLibrary(resolved_data)
+    asset_service = AssetService(resolved_data, fetcher=asset_fetcher)
+    pdf_service = PdfExportService(resolved_frontend, asset_service, renderer=pdf_renderer)
+
+    app = FastAPI(title="ArXtract", version="0.1.0")
+    app.state.library = library
+    app.state.assets = asset_service
+    app.state.pdf = pdf_service
+    app.state.frontend_dir = resolved_frontend
+
+    for exc_type in _ERROR_MAP:
+        app.add_exception_handler(exc_type, _handle_domain_error)
+
+    app.mount("/static", StaticFiles(directory=resolved_frontend), name="static")
+
+    @app.get("/api/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        return FileResponse(resolved_frontend / "index.html")
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def manifest() -> FileResponse:
+        return FileResponse(
+            resolved_frontend / "manifest.webmanifest",
+            media_type="application/manifest+json",
+        )
+
+    @app.get("/api/papers")
+    async def list_papers() -> JSONResponse:
+        papers = await run_in_threadpool(library.list_papers)
+        return JSONResponse({"papers": papers}, headers=PRIVATE_HEADERS)
+
+    @app.get("/api/papers/{paper_id}")
+    async def get_paper(paper_id: str) -> JSONResponse:
+        detail = await run_in_threadpool(library.get_paper_detail, paper_id)
+        return JSONResponse(detail, headers=PRIVATE_HEADERS)
+
+    @app.get("/api/papers/{paper_id}/source/{loc_id:path}")
+    async def get_source_loc(paper_id: str, loc_id: str) -> JSONResponse:
+        payload = await run_in_threadpool(library.get_source_loc, paper_id, loc_id)
+        return JSONResponse(payload, headers=PRIVATE_HEADERS)
+
+    @app.get("/api/papers/{paper_id}/assets/{filename}", response_class=FileResponse)
+    async def get_asset(paper_id: str, filename: str) -> FileResponse:
+        path, media_type = await run_in_threadpool(asset_service.resolve_asset_file, paper_id, filename)
+        return FileResponse(path, media_type=media_type, headers=PRIVATE_HEADERS)
+
+    @app.get("/papers/{paper_id}", response_class=HTMLResponse)
+    async def read_paper(paper_id: str) -> HTMLResponse:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+        urls = collect_image_urls(bundle.paper, bundle.final_markdown)
+        asset_map = await run_in_threadpool(asset_service.ensure_assets, bundle.paper.paper_id, urls)
+        html_doc = await run_in_threadpool(
+            render_reader_html,
+            bundle,
+            asset_map=asset_map,
+            frontend_dir=resolved_frontend,
+        )
+        return HTMLResponse(html_doc, headers=PRIVATE_HEADERS)
+
+    @app.get("/api/papers/{paper_id}/export/html")
+    async def export_html(paper_id: str) -> Response:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+        urls = collect_image_urls(bundle.paper, bundle.final_markdown)
+        asset_map = await run_in_threadpool(asset_service.ensure_assets, bundle.paper.paper_id, urls)
+        offline_doc = await run_in_threadpool(
+            render_offline_html,
+            bundle,
+            asset_map=asset_map,
+            asset_service=asset_service,
+            frontend_dir=resolved_frontend,
+        )
+        safe_title = _safe_title_stem(bundle.paper.title, bundle.paper.paper_id)
+        return Response(
+            offline_doc,
+            media_type="text/html; charset=utf-8",
+            headers=_download_headers(
+                f"arxtract-{bundle.paper.paper_id}.html",
+                f"{bundle.paper.paper_id} - {safe_title}.html",
+            ),
+        )
+
+    @app.get("/api/papers/{paper_id}/export/pdf")
+    async def export_pdf(paper_id: str) -> Response:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+        pdf_bytes = await pdf_service.get_or_create_pdf(bundle)
+        safe_title = _safe_title_stem(bundle.paper.title, bundle.paper.paper_id)
+        return Response(
+            pdf_bytes,
+            media_type="application/pdf",
+            headers=_download_headers(
+                f"arxtract-{bundle.paper.paper_id}.pdf",
+                f"{bundle.paper.paper_id} - {safe_title}.pdf",
+            ),
+        )
+
+    @app.get("/api/papers/{paper_id}/export/md")
+    async def export_markdown(paper_id: str) -> Response:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+        safe_title = _safe_title_stem(bundle.paper.title, bundle.paper.paper_id)
+        return Response(
+            bundle.final_markdown,
+            media_type="text/markdown; charset=utf-8",
+            headers=_download_headers(
+                f"arxtract-{bundle.paper.paper_id}.md",
+                f"{bundle.paper.paper_id} - {safe_title}.md",
+            ),
+        )
+
+    return app
+
+
+app = create_app()

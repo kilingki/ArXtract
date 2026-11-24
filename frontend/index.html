@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#1b365d">
+    <title>ArXtract</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" href="/static/icon-192.png" type="image/png">
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <main class="library-main">
+      <header class="library-header">
+        <div>
+          <h1>ArXtract</h1>
+          <p class="subtitle">로컬 PC에서 분석한 arXiv 논문 학습 노트 라이브러리</p>
+        </div>
+        <button id="refresh" type="button">새로고침</button>
+      </header>
+
+      <section class="filter-section" aria-label="논문 검색">
+        <label for="paper-filter" class="sr-only">논문 제목 또는 arXiv ID 검색</label>
+        <input
+          id="paper-filter"
+          type="search"
+          placeholder="논문 제목, arXiv ID, 저자 검색..."
+          autocomplete="off"
+        >
+        <p id="library-status" class="status-line" role="status"></p>
+        <noscript>논문 목록을 보려면 JavaScript를 켜 주세요.</noscript>
+      </section>
+
+      <section aria-labelledby="papers-heading">
+        <h2 id="papers-heading" class="section-title">저장된 논문</h2>
+        <ul id="papers-list" class="papers-list"></ul>
+      </section>
+    </main>
+  </body>
+</html>
