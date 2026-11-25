@@ -291,6 +291,73 @@ class TestLLMClient(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_enable_thinking_override_and_truncation_fallback(self) -> None:
+        calls: list[dict[str, Any]] = []
+
+        def handler(path: str, body: dict[str, Any]):
+            calls.append(body)
+            if body["chat_template_kwargs"]["enable_thinking"]:
+                return 200, {
+                    "choices": [{"finish_reason": "length", "message": {"content": '{"partial": 1'}}],
+                }
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"issues": []}'}}],
+            }
+
+        with _StubServer(handler) as srv:
+            cfg = AppConfig(llm_url=srv.base_url, llm_enable_thinking=False, llm_max_retries=2)
+            client = OpenAICompatibleLLMClient(cfg)
+            try:
+                _, parsed = complete_with_retry(
+                    client,
+                    [{"role": "user", "content": "{}"}],
+                    lambda resp: parse_json_response(resp.content),
+                    config=cfg,
+                    enable_thinking=True,
+                    stage="review",
+                    label="unit-LU-01",
+                )
+                self.assertEqual(parsed, {"issues": []})
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(calls[0]["chat_template_kwargs"]["enable_thinking"])
+                self.assertFalse(calls[1]["chat_template_kwargs"]["enable_thinking"])
+            finally:
+                client.close()
+
+    def test_complete_with_retry_preserves_tail_for_long_outputs(self) -> None:
+        calls: list[list[dict[str, str]]] = []
+
+        def handler(path: str, body: dict[str, Any]):
+            calls.append(body["messages"])
+            if len(calls) == 1:
+                long_body = ("A" * 2000) + "\n<!-- ARXTRACT_META\n{broken_tail_marker}\n-->"
+                return 200, {
+                    "choices": [{"finish_reason": "stop", "message": {"content": long_body}}],
+                }
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+            }
+
+        with _StubServer(handler) as srv:
+            cfg = AppConfig(llm_url=srv.base_url, llm_max_retries=1)
+            client = OpenAICompatibleLLMClient(cfg)
+            try:
+                _, parsed = complete_with_retry(
+                    client,
+                    [{"role": "user", "content": "{}"}],
+                    lambda resp: parse_json_response(resp.content),
+                    config=cfg,
+                    stage="write",
+                    label="LU-07",
+                )
+                self.assertEqual(parsed, {"ok": True})
+                self.assertEqual(len(calls), 2)
+                assistant_msg = calls[1][-2]["content"]
+                self.assertIn("broken_tail_marker", assistant_msg)
+                self.assertIn("middle omitted", assistant_msg)
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

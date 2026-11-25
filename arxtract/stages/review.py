@@ -40,7 +40,11 @@ from arxtract.storage import PaperStore
 MAX_REVISIONS = 1
 _BRACKET_RE = re.compile(r"\[([^\[\]]+)\](?!\()")
 _SINGLE_LOC_RE = re.compile(
-    r"^(?:abstract\d+(?:\.\d+)*|S(?:x?\d+)(?:\.[A-Za-z0-9_-]+)*|sec-\d+(?:\.[A-Za-z0-9_-]+)*)$"
+    r"^(?:abstract\d+(?:\.\d+)*|S(?:x?\d+)(?:\.[A-Za-z0-9_-]+)*|sec-\d+(?:\.[A-Za-z0-9_-]+)*|(?:UKU|EKU)-\d+)$"
+)
+_SELF_NEGATED_ISSUE_RE = re.compile(
+    r"(?:(?:^|[.\s])(?:실제\s*)?오류(?:는)?\s*없음\.?\s*$|(?:no\s+(?:actual\s+)?error|is\s+accurate|are\s+accurate)\.?\s*$)",
+    re.IGNORECASE,
 )
 _WORD_RE = re.compile(r"[a-zA-Z0-9가-힣]{2,}")
 _MATH_SEGMENT_RE = re.compile(
@@ -428,6 +432,10 @@ def _run_deterministic_checks(
     return result, issues
 
 
+def _is_self_negated_issue(description: str) -> bool:
+    return bool(_SELF_NEGATED_ISSUE_RE.search(description.strip()))
+
+
 def _parse_unit_llm_issues(
     raw_content: str,
     *,
@@ -442,9 +450,14 @@ def _parse_unit_llm_issues(
     valid_dims = {"completeness", "faithfulness", "redundancy"}
     valid_sevs = {"error", "warning"}
     issues: list[ReviewIssue] = []
-    for idx, item in enumerate(raw_issues, start=1):
+    for item in raw_issues:
         if not isinstance(item, dict):
             raise LLMValidationError(f"Stage 5 issue entry for {unit_id} must be a JSON object")
+        confirmed = item.get("confirmed", True)
+        if not isinstance(confirmed, bool):
+            raise LLMValidationError(
+                f"Stage 5 issue 'confirmed' field for {unit_id} must be boolean: {item!r}"
+            )
         dim = item.get("dimension")
         sev = item.get("severity")
         desc = item.get("description")
@@ -453,15 +466,19 @@ def _parse_unit_llm_issues(
             raise LLMValidationError(
                 f"Stage 5 invalid unit issue fields for {unit_id}: {item!r}"
             )
+        cleaned_desc = desc.strip()
+        if not confirmed or _is_self_negated_issue(cleaned_desc):
+            continue
         if not isinstance(ev, list):
             ev = []
+        issue_idx = len(issues) + 1
         issues.append(
             ReviewIssue(
-                issue_id=f"{prefix}-{unit_id}-{idx:02d}",
+                issue_id=f"{prefix}-{unit_id}-{issue_idx:02d}",
                 dimension=dim,
                 severity=sev,
                 unit_id=unit_id,
-                description=desc.strip(),
+                description=cleaned_desc,
                 evidence_locs=[str(x) for x in ev if isinstance(x, str) and x.strip()],
                 source="llm",
             )
@@ -504,6 +521,7 @@ def _review_single_unit_with_llm(
         json_mode=True,
         json_schema=REVIEW_UNIT_JSON_SCHEMA,
         schema_name="review_unit_issues",
+        enable_thinking=config.llm_review_enable_thinking,
         stage="review",
         label=f"{label_prefix}-{draft.unit_id}",
         prompt_version=PROMPT_VERSIONS["review"],

@@ -76,6 +76,7 @@ class LLMClient(Protocol):
         json_mode: bool = True,
         json_schema: dict[str, Any] | None = None,
         schema_name: str = "response",
+        enable_thinking: bool | None = None,
         stage: str = "",
         label: str = "",
         prompt_version: str = "",
@@ -166,6 +167,7 @@ class OpenAICompatibleLLMClient:
         json_mode: bool = True,
         json_schema: dict[str, Any] | None = None,
         schema_name: str = "response",
+        enable_thinking: bool | None = None,
         stage: str = "",
         label: str = "",
         prompt_version: str = "",
@@ -176,13 +178,16 @@ class OpenAICompatibleLLMClient:
                 f"max_tokens must be in 1..4096 for local runtime, got {effective_max_tokens}"
             )
         effective_temp = self._config.llm_temperature if temperature is None else temperature
+        effective_thinking = (
+            self._config.llm_enable_thinking if enable_thinking is None else enable_thinking
+        )
 
         payload: dict[str, Any] = {
             "model": self._config.llm_model,
             "messages": messages,
             "max_tokens": effective_max_tokens,
             "temperature": effective_temp,
-            "chat_template_kwargs": {"enable_thinking": self._config.llm_enable_thinking},
+            "chat_template_kwargs": {"enable_thinking": effective_thinking},
         }
         if json_mode:
             if json_schema is not None and self._config.llm_use_json_schema:
@@ -273,6 +278,12 @@ class OpenAICompatibleLLMClient:
         )
 
 
+def _truncate_for_feedback(text: str, *, head: int = 600, tail: int = 1000) -> str:
+    if len(text) <= head + tail:
+        return text
+    return f"{text[:head]}\n... (middle omitted) ...\n{text[-tail:]}"
+
+
 def complete_with_retry(
     llm: LLMClient,
     messages: list[dict[str, str]],
@@ -282,6 +293,7 @@ def complete_with_retry(
     json_mode: bool = True,
     json_schema: dict[str, Any] | None = None,
     schema_name: str = "response",
+    enable_thinking: bool | None = None,
     stage: str = "",
     label: str = "",
     prompt_version: str = "",
@@ -292,6 +304,7 @@ def complete_with_retry(
 ) -> tuple[LLMResponse, T]:
     """Call llm.complete with bounded self-healing retries on protocol/validation/CJK errors."""
     working_messages = list(messages)
+    current_thinking = enable_thinking
     for attempt in range(config.llm_max_retries + 1):
         call_label = label if attempt == 0 else f"{label}:retry{attempt}"
         resp: LLMResponse | None = None
@@ -303,6 +316,8 @@ def complete_with_retry(
             "label": call_label,
             "prompt_version": prompt_version,
         }
+        if current_thinking is not None:
+            call_kwargs["enable_thinking"] = current_thinking
         if json_schema is not None and config.llm_use_json_schema:
             call_kwargs["json_schema"] = json_schema
             call_kwargs["schema_name"] = schema_name
@@ -313,6 +328,14 @@ def complete_with_retry(
         except (LLMProtocolError, LLMValidationError, LLMResponseTruncatedError) as exc:
             if attempt >= config.llm_max_retries:
                 raise
+            effective_thinking = (
+                config.llm_enable_thinking if current_thinking is None else current_thinking
+            )
+            if effective_thinking and (
+                isinstance(exc, LLMResponseTruncatedError)
+                or (isinstance(exc, LLMProtocolError) and "reasoning_content" in str(exc))
+            ):
+                current_thinking = False
             working_messages = list(messages)
             if isinstance(exc, LLMResponseTruncatedError):
                 working_messages.append(
@@ -327,7 +350,7 @@ def complete_with_retry(
             else:
                 if resp is not None and resp.content.strip():
                     working_messages.append(
-                        {"role": "assistant", "content": resp.content[:1500]}
+                        {"role": "assistant", "content": _truncate_for_feedback(resp.content)}
                     )
                 working_messages.append(
                     {
@@ -346,7 +369,7 @@ def complete_with_retry(
                 if attempt < config.llm_max_retries:
                     working_messages = list(messages)
                     working_messages.append(
-                        {"role": "assistant", "content": resp.content[:1500]}
+                        {"role": "assistant", "content": _truncate_for_feedback(resp.content)}
                     )
                     working_messages.append(
                         {

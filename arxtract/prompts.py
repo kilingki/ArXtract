@@ -10,7 +10,7 @@ PROMPT_VERSIONS: dict[str, str] = {
     "integrate": "integrate-v1",
     "plan": "plan-v3",
     "write": "write-v3",
-    "review": "review-v3",
+    "review": "review-v4",
 }
 
 _KNOWLEDGE_CATEGORIES: list[str] = [
@@ -235,8 +235,21 @@ REVIEW_UNIT_JSON_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["dimension", "severity", "description", "evidence_locs"],
+                "required": [
+                    "claim_in_draft",
+                    "source_fact",
+                    "analysis",
+                    "confirmed",
+                    "dimension",
+                    "severity",
+                    "description",
+                    "evidence_locs",
+                ],
                 "properties": {
+                    "claim_in_draft": {"type": "string"},
+                    "source_fact": {"type": "string"},
+                    "analysis": {"type": "string"},
+                    "confirmed": {"type": "boolean"},
                     "dimension": {"type": "string", "enum": ["completeness", "faithfulness", "redundancy"]},
                     "severity": {"type": "string", "enum": ["error", "warning"]},
                     "description": {"type": "string"},
@@ -539,7 +552,7 @@ def _write_format_instructions(output_language: str) -> str:
         "Output format requirements:\n"
         "1. Write clean, mobile-friendly Markdown starting with `## <unit_title>`.\n"
         "2. LENGTH BUDGET: Target roughly 700-1200 words (well under 2800 tokens) per unit so the full Markdown and trailing ARXTRACT_META block never truncate at 4096 tokens.\n"
-        "3. Cite paper claims and quantitative facts inline with exact bracketed location IDs from `supporting_paragraphs`, e.g. `[S3.SS2.SSS1.p1]` or `[abstract1.1]` (do NOT invent prose labels like `[Figure 1]` or `[Section 3]`).\n"
+        "3. Cite paper claims and quantitative facts inline with exact bracketed location IDs from `supporting_paragraphs`, e.g. `[S3.SS2.SSS1.p1]` or `[abstract1.1]` (do NOT invent prose labels like `[Figure 1]` or `[Section 3]`, and NEVER cite internal knowledge IDs like `[UKU-0003]` or `[EKU-0001]` inline).\n"
         f"4. Explicitly distinguish explanatory intuition/interpretation from direct paper claims using a blockquote prefixed with `> **{note_label}** ...`.\n"
         "5. Preserve planned equations using `$...$` or `$$...$$` and explain every variable/symbol and why the equation works.\n"
         "6. Include planned figures (`![label](image_url)` with caption) or Markdown tables ONLY using the exact URLs/tables provided. Do NOT invent images, numbers, or citations.\n"
@@ -661,9 +674,13 @@ def build_review_unit_messages(
         "Severity rules:\n"
         "- Use 'error' ONLY for clear factual contradiction/distortion, fabricated numbers/claims unsupported by any provided material, missing core assigned UKUs/equations, or invalid citations.\n"
         "- Use 'warning' for minor polish, mild verbosity, or non-critical omissions.\n"
-        "- Output concise 1-2 sentence descriptions directly without thinking-aloud monologues; return at most the 6 highest-impact issues.\n"
+        "Evidence-first verification protocol (MUST follow for every candidate issue):\n"
+        "1. First populate `claim_in_draft` (short verbatim snippet <= 120 chars from `draft_markdown`), `source_fact` (short matching snippet <= 120 chars from ground-truth materials), and `analysis` (concise comparison).\n"
+        "2. Double-check matrix multiplication dimensions (e.g., row vector $Q \\in \\mathbb{R}^{n \\times d_{\\text{model}}}$ times $W \\in \\mathbb{R}^{d_{\\text{model}} \\times d_k}$) and table row labels row-by-row in `planned_tables` before claiming a mismatch.\n"
+        "3. Set `confirmed: true` ONLY if `analysis` confirms a genuine unresolved discrepancy/omission/redundancy. NEVER set `confirmed: true` if `analysis` finds that the draft matches the ground truth (if there is no actual error, omit the item or set `confirmed: false`).\n"
+        "4. Keep thinking and `analysis`/`description` concise (1-2 short sentences) so the JSON completes comfortably under 4096 tokens; return at most the 6 highest-impact issues.\n"
         f"{_lang_instruction(output_language)}\n"
-        "Respond with ONLY a valid JSON object: {\"issues\": [{\"dimension\": \"completeness | faithfulness | redundancy\", \"severity\": \"error | warning\", \"description\": \"...\", \"evidence_locs\": [\"...\"]}]}"
+        'Respond with ONLY a valid JSON object: {"issues": [{"claim_in_draft": "...", "source_fact": "...", "analysis": "...", "confirmed": true, "dimension": "completeness | faithfulness | redundancy", "severity": "error | warning", "description": "...", "evidence_locs": ["..."]}]}'
     )
     user_payload = {
         "unit_id": unit_id,

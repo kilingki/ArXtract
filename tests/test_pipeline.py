@@ -13,7 +13,13 @@ from arxtract.config import AppConfig
 from arxtract.llm import LLMResponse
 from arxtract.pipeline import ArXtractPipeline, StageExecutionError
 from arxtract.schemas import DimensionAssessment, LLMCallRecord, ReviewIssue
-from arxtract.stages.review import _build_final_assessments, _equation_present
+from arxtract.stages.review import (
+    _build_final_assessments,
+    _equation_present,
+    _extract_inline_citations,
+    _parse_unit_llm_issues,
+    _run_deterministic_checks,
+)
 from arxtract.storage import PaperStore
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "sample_arxiv.html"
@@ -56,6 +62,7 @@ class MockLLMClient:
         json_mode: bool = True,
         json_schema: dict[str, Any] | None = None,
         schema_name: str = "response",
+        enable_thinking: bool | None = None,
         stage: str = "",
         label: str = "",
         prompt_version: str = "",
@@ -593,6 +600,78 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(v1_store.load_review_report().model_dump(mode="json"), v1_report_before)
             self.assertEqual(v2_store.load_review_report().status, "issues_remaining")
             self.assertEqual(PaperStore.list_versions(Path(tmp), "2401.00001"), ["v1", "v2"])
+
+    def test_extract_inline_citations_catches_internal_uku_eku_ids(self) -> None:
+        sample = "Claim [UKU-0003] and [EKU-0001, S1.p1]."
+        self.assertEqual(
+            _extract_inline_citations(sample),
+            ["UKU-0003", "EKU-0001", "S1.p1"],
+        )
+
+    def test_parse_unit_llm_issues_filters_unconfirmed_and_self_negated(self) -> None:
+        raw = json.dumps(
+            {
+                "issues": [
+                    {
+                        "claim_in_draft": "O(1)",
+                        "source_fact": "O(1)",
+                        "analysis": "일치함",
+                        "confirmed": False,
+                        "dimension": "faithfulness",
+                        "severity": "error",
+                        "description": "원래 오탐 후보",
+                        "evidence_locs": ["S4.T1"],
+                    },
+                    {
+                        "claim_in_draft": "n < d",
+                        "source_fact": "n < d",
+                        "analysis": "동일함",
+                        "confirmed": True,
+                        "dimension": "faithfulness",
+                        "severity": "error",
+                        "description": "설명 확인 결과 일치합니다. 오류 없음.",
+                        "evidence_locs": ["S4.p4"],
+                    },
+                    {
+                        "claim_in_draft": "99.9",
+                        "source_fact": "93.3",
+                        "analysis": "수치 불일치",
+                        "confirmed": True,
+                        "dimension": "faithfulness",
+                        "severity": "error",
+                        "description": "표 4의 F1 수치가 원문(93.3)과 다릅니다.",
+                        "evidence_locs": ["S6.T4"],
+                    },
+                ]
+            }
+        )
+        issues = _parse_unit_llm_issues(raw, unit_id="LU-04", prefix="RECHECK")
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].issue_id, "RECHECK-LU-04-01")
+        self.assertIn("93.3", issues[0].description)
+
+    def test_parse_draft_output_includes_json_error_window(self) -> None:
+        from arxtract.llm import LLMProtocolError
+        from arxtract.stages.write import parse_draft_output
+
+        bad_draft = (
+            "## Unit\n\nBody.\n\n<!-- ARXTRACT_META\n"
+            '{"covered_uku_ids": ["UKU-0001"], "context_summary": "broken "quote" here"}\n'
+            "-->"
+        )
+        with self.assertRaises(LLMProtocolError) as ctx:
+            parse_draft_output(
+                bad_draft,
+                unit_id="LU-07",
+                required_primary_ukus={"UKU-0001"},
+                all_valid_ukus={"UKU-0001"},
+                valid_locs={"S1.p1"},
+                valid_eqs=set(),
+                valid_figs=set(),
+                valid_tbls=set(),
+            )
+        self.assertIn("Near error:", str(ctx.exception))
+        self.assertIn('broken "quote" here', str(ctx.exception))
 
 
 if __name__ == "__main__":

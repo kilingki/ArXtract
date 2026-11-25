@@ -56,8 +56,12 @@ def parse_draft_output(
     try:
         meta_dict = json.loads(meta_raw)
     except json.JSONDecodeError as exc:
+        start = max(0, exc.pos - 80)
+        end = min(len(meta_raw), exc.pos + 80)
+        snippet = meta_raw[start:end].replace("\n", "\\n")
         raise LLMProtocolError(
-            f"Draft output for unit {unit_id} has invalid JSON in ARXTRACT_META: {exc}"
+            f"Draft output for unit {unit_id} has invalid JSON in ARXTRACT_META: {exc}. "
+            f"Near error: {snippet!r}. Escape internal double quotes (\\\") and avoid raw backslashes inside JSON strings."
         ) from exc
 
     if not isinstance(meta_dict, dict):

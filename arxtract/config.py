@@ -42,6 +42,7 @@ class AppConfig:
     llm_max_tokens: int = 4096
     llm_temperature: float = 0.1
     llm_enable_thinking: bool = False
+    llm_review_enable_thinking: bool = False
     llm_use_json_mode: bool = True
     llm_use_json_schema: bool = False
     llm_max_retries: int = 2
@@ -108,6 +109,10 @@ class AppConfig:
         if "ARXTRACT_LLM_ENABLE_THINKING" in src:
             kwargs["llm_enable_thinking"] = _parse_bool(
                 src["ARXTRACT_LLM_ENABLE_THINKING"], "ARXTRACT_LLM_ENABLE_THINKING"
+            )
+        if "ARXTRACT_LLM_REVIEW_ENABLE_THINKING" in src:
+            kwargs["llm_review_enable_thinking"] = _parse_bool(
+                src["ARXTRACT_LLM_REVIEW_ENABLE_THINKING"], "ARXTRACT_LLM_REVIEW_ENABLE_THINKING"
             )
         if "ARXTRACT_LLM_USE_JSON_MODE" in src:
             kwargs["llm_use_json_mode"] = _parse_bool(
