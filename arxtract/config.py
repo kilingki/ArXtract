@@ -47,11 +47,14 @@ class AppConfig:
     llm_use_json_schema: bool = False
     llm_max_retries: int = 2
     llm_detect_cjk_leakage: bool = True
+    llm_concurrency: int = 1
     enable_stage_cache: bool = True
     output_language: str = "ko"
     chunk_max_chars: int = 7500
     integrate_batch_max_units: int = 12
     integrate_batch_max_chars: int = 9000
+    integrate_split_threshold: int = 45
+    plan_split_threshold: int = 40
 
     def __post_init__(self) -> None:
         if not self.llm_url.strip():
@@ -70,6 +73,10 @@ class AppConfig:
             raise ValueError(
                 f"llm_max_retries must be in 0..5, got {self.llm_max_retries}"
             )
+        if not (1 <= self.llm_concurrency <= 8):
+            raise ValueError(
+                f"llm_concurrency must be in 1..8, got {self.llm_concurrency}"
+            )
         if self.output_language not in {"ko", "en"}:
             raise ValueError(f"output_language must be 'ko' or 'en', got {self.output_language!r}")
         if self.chunk_max_chars < 500:
@@ -81,6 +88,14 @@ class AppConfig:
         if self.integrate_batch_max_chars < 1000:
             raise ValueError(
                 f"integrate_batch_max_chars must be >= 1000, got {self.integrate_batch_max_chars}"
+            )
+        if self.integrate_split_threshold < 5:
+            raise ValueError(
+                f"integrate_split_threshold must be >= 5, got {self.integrate_split_threshold}"
+            )
+        if self.plan_split_threshold < 5:
+            raise ValueError(
+                f"plan_split_threshold must be >= 5, got {self.plan_split_threshold}"
             )
 
     @classmethod
@@ -130,6 +145,10 @@ class AppConfig:
             kwargs["llm_detect_cjk_leakage"] = _parse_bool(
                 src["ARXTRACT_LLM_DETECT_CJK_LEAKAGE"], "ARXTRACT_LLM_DETECT_CJK_LEAKAGE"
             )
+        if "ARXTRACT_LLM_CONCURRENCY" in src:
+            kwargs["llm_concurrency"] = _parse_int(
+                src["ARXTRACT_LLM_CONCURRENCY"], "ARXTRACT_LLM_CONCURRENCY"
+            )
         if "ARXTRACT_ENABLE_STAGE_CACHE" in src:
             kwargs["enable_stage_cache"] = _parse_bool(
                 src["ARXTRACT_ENABLE_STAGE_CACHE"], "ARXTRACT_ENABLE_STAGE_CACHE"
@@ -147,6 +166,14 @@ class AppConfig:
         if "ARXTRACT_INTEGRATE_BATCH_MAX_CHARS" in src:
             kwargs["integrate_batch_max_chars"] = _parse_int(
                 src["ARXTRACT_INTEGRATE_BATCH_MAX_CHARS"], "ARXTRACT_INTEGRATE_BATCH_MAX_CHARS"
+            )
+        if "ARXTRACT_INTEGRATE_SPLIT_THRESHOLD" in src:
+            kwargs["integrate_split_threshold"] = _parse_int(
+                src["ARXTRACT_INTEGRATE_SPLIT_THRESHOLD"], "ARXTRACT_INTEGRATE_SPLIT_THRESHOLD"
+            )
+        if "ARXTRACT_PLAN_SPLIT_THRESHOLD" in src:
+            kwargs["plan_split_threshold"] = _parse_int(
+                src["ARXTRACT_PLAN_SPLIT_THRESHOLD"], "ARXTRACT_PLAN_SPLIT_THRESHOLD"
             )
         return cls(**kwargs)
 

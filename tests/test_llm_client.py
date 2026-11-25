@@ -18,6 +18,7 @@ from arxtract.llm import (
     complete_with_retry,
     find_cjk_leakage,
     parse_json_response,
+    run_bounded,
 )
 
 
@@ -357,6 +358,24 @@ class TestLLMClient(unittest.TestCase):
                 self.assertIn("middle omitted", assistant_msg)
             finally:
                 client.close()
+
+    def test_run_bounded_preserves_order_and_propagates_errors(self) -> None:
+        import time
+
+        def worker(x: int) -> int:
+            time.sleep(0.02 * (4 - x))
+            return x * 10
+
+        self.assertEqual(run_bounded([1, 2, 3, 4], worker, max_workers=1), [10, 20, 30, 40])
+        self.assertEqual(run_bounded([1, 2, 3, 4], worker, max_workers=3), [10, 20, 30, 40])
+
+        def failing_worker(x: int) -> int:
+            if x == 2:
+                raise RuntimeError("boom")
+            return x
+
+        with self.assertRaises(RuntimeError):
+            run_bounded([1, 2, 3], failing_worker, max_workers=3)
 
 
 if __name__ == "__main__":

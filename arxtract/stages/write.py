@@ -53,16 +53,33 @@ def parse_draft_output(
         raise LLMValidationError(f"Draft output for unit {unit_id} produced empty Markdown body")
 
     meta_raw = match.group(1).strip()
+    meta_dict: Any = None
     try:
         meta_dict = json.loads(meta_raw)
     except json.JSONDecodeError as exc:
-        start = max(0, exc.pos - 80)
-        end = min(len(meta_raw), exc.pos + 80)
-        snippet = meta_raw[start:end].replace("\n", "\\n")
-        raise LLMProtocolError(
-            f"Draft output for unit {unit_id} has invalid JSON in ARXTRACT_META: {exc}. "
-            f"Near error: {snippet!r}. Escape internal double quotes (\\\") and avoid raw backslashes inside JSON strings."
-        ) from exc
+        meta_trimmed = meta_raw.rstrip()
+        recovered = False
+        if exc.pos >= len(meta_trimmed) and meta_trimmed.endswith("}"):
+            try:
+                candidate = json.loads(meta_trimmed + "}")
+            except json.JSONDecodeError:
+                candidate = None
+            if isinstance(candidate, dict):
+                meta_dict = candidate
+                recovered = True
+        if not recovered:
+            start = max(0, exc.pos - 80)
+            end = min(len(meta_raw), exc.pos + 80)
+            snippet = meta_raw[start:end].replace("\n", "\\n")
+            eof_hint = (
+                " Ensure all opening '{' and '[' brackets are closed (e.g., '}}' after defined_terms) before '-->'."
+                if exc.pos >= len(meta_trimmed)
+                else ""
+            )
+            raise LLMProtocolError(
+                f"Draft output for unit {unit_id} has invalid JSON in ARXTRACT_META: {exc}. "
+                f"Near error: {snippet!r}. Escape internal double quotes (\\\") and avoid raw backslashes inside JSON strings.{eof_hint}"
+            ) from exc
 
     if not isinstance(meta_dict, dict):
         raise LLMProtocolError(f"Draft ARXTRACT_META for unit {unit_id} must be a JSON object")

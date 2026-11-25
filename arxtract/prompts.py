@@ -6,9 +6,9 @@ import json
 from typing import Any
 
 PROMPT_VERSIONS: dict[str, str] = {
-    "extract": "extract-v1",
-    "integrate": "integrate-v1",
-    "plan": "plan-v3",
+    "extract": "extract-v2",
+    "integrate": "integrate-v2",
+    "plan": "plan-v4",
     "write": "write-v3",
     "review": "review-v4",
 }
@@ -161,6 +161,115 @@ INTEGRATE_GLOBAL_JSON_SCHEMA: dict[str, Any] = {
                     "to_id": {"type": "string"},
                     "relation": {"type": "string", "enum": _RELATION_TYPES},
                     "description": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+INTEGRATE_DEDUP_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["duplicate_groups"],
+    "properties": {
+        "duplicate_groups": {
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "string"}},
+        }
+    },
+}
+
+INTEGRATE_RELATIONS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["relations"],
+    "properties": {
+        "relations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["from_id", "to_id", "relation", "description"],
+                "properties": {
+                    "from_id": {"type": "string"},
+                    "to_id": {"type": "string"},
+                    "relation": {"type": "string", "enum": _RELATION_TYPES},
+                    "description": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+PLAN_OUTLINE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["learning_goal", "target_audience", "prerequisites", "units"],
+    "properties": {
+        "learning_goal": {"type": "string"},
+        "target_audience": {"type": "string"},
+        "prerequisites": {"type": "array", "items": {"type": "string"}},
+        "units": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["unit_id", "title", "depth", "primary_uku_ids"],
+                "properties": {
+                    "unit_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "depth": {"type": "string", "enum": ["overview", "detailed", "deep_dive"]},
+                    "primary_uku_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                },
+            },
+        },
+    },
+}
+
+PLAN_DETAIL_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["glossary", "units"],
+    "properties": {
+        "glossary": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["term", "definition_hint", "introduced_in_unit"],
+                "properties": {
+                    "term": {"type": "string"},
+                    "definition_hint": {"type": "string"},
+                    "introduced_in_unit": {"type": "string"},
+                },
+            },
+        },
+        "units": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "unit_id",
+                    "objective",
+                    "reference_uku_ids",
+                    "equation_ids",
+                    "figure_ids",
+                    "table_ids",
+                    "pedagogical_notes",
+                    "source_order_rationale",
+                ],
+                "properties": {
+                    "unit_id": {"type": "string"},
+                    "objective": {"type": "string"},
+                    "reference_uku_ids": {"type": "array", "items": {"type": "string"}},
+                    "equation_ids": {"type": "array", "items": {"type": "string"}},
+                    "figure_ids": {"type": "array", "items": {"type": "string"}},
+                    "table_ids": {"type": "array", "items": {"type": "string"}},
+                    "pedagogical_notes": {"type": "string"},
+                    "source_order_rationale": {"type": "string"},
                 },
             },
         },
@@ -476,6 +585,63 @@ def build_integrate_global_messages(
     ]
 
 
+def build_integrate_dedup_messages(
+    *,
+    paper_title: str,
+    window_id: str,
+    unit_headers: list[dict[str, Any]],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build lightweight Stage 2 duplicate-detection messages for a UKU window."""
+    system = (
+        "You are identifying cross-batch duplicate Unified Knowledge Units (UKUs) for ArXtract.\n"
+        "Given compact unit headers, return ONLY `duplicate_groups` listing exact `uku_id`s that represent "
+        "the SAME concept and should be merged (return [] if none).\n"
+        "Do NOT merge distinct sub-methods, distinct experiments, or complementary concepts unless they truly describe the same topic.\n"
+        f"{_lang_instruction(output_language)}\n"
+        'Respond with ONLY a valid JSON object: {"duplicate_groups": [["UKU-0001", "UKU-0005"]]}'
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "window_id": window_id,
+        "units": unit_headers,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_integrate_relations_messages(
+    *,
+    paper_title: str,
+    window_id: str,
+    unit_headers: list[dict[str, Any]],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build Stage 2 relation-extraction messages for a bounded UKU community window."""
+    system = (
+        "You are building a typed knowledge relation graph across Unified Knowledge Units (UKUs) for ArXtract.\n"
+        "Given unit headers in this window, extract up to 25 highest-value typed relations "
+        "(`prerequisite_of`, `implements`, `evaluates`, `contrasts_with`, `supports`, `limits`, `uses_equation`).\n"
+        "Rules:\n"
+        "1. Use ONLY exact `uku_id` strings from `units`.\n"
+        "2. Prioritize `prerequisite_of` edges that establish conceptual learning dependencies.\n"
+        "3. Keep each `description` concise (1 short sentence).\n"
+        f"4. {_lang_instruction(output_language)}\n"
+        '5. Respond with ONLY a valid JSON object: {"relations": [{"from_id": "UKU-0001", "to_id": "UKU-0002", "relation": "prerequisite_of", "description": "..."}]}'
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "window_id": window_id,
+        "units": unit_headers,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
 def build_plan_messages(
     *,
     paper_title: str,
@@ -486,6 +652,7 @@ def build_plan_messages(
     equations_catalog: list[dict[str, Any]],
     figures_catalog: list[dict[str, Any]],
     tables_catalog: list[dict[str, Any]],
+    recommended_order: list[str] | None = None,
     output_language: str,
 ) -> list[dict[str, str]]:
     """Build messages for Stage 3 (Content Planning)."""
@@ -495,7 +662,7 @@ def build_plan_messages(
         "You are a curriculum architect for ArXtract.\n"
         "Reorganize the unified knowledge of a research paper into an optimal learning sequence.\n"
         "Rules:\n"
-        "1. Optimize for learnability, NOT the original paper section order. Introduce prerequisites and core intuition before technical details, math, experiments, and limitations.\n"
+        "1. Optimize for learnability, NOT the original paper section order. Use `recommended_prerequisite_order` as a topological guide so prerequisites and core intuition precede technical details, math, experiments, and limitations.\n"
         f"2. COHESIVE GROUPING & OUTPUT BUDGET: Design {target_unit_range} cohesive learning units (do NOT fragment into tiny 1-UKU units). "
         "Cap `glossary` to at most 10 essential terms with 1-sentence hints, keep `objective`, `pedagogical_notes`, and `source_order_rationale` concise (1-2 short sentences each), "
         "and keep `reference_uku_ids` to at most 3 key cross-references per unit so the entire JSON fits comfortably under 4096 output tokens.\n"
@@ -511,6 +678,7 @@ def build_plan_messages(
         "paper_title": paper_title,
         "expected_uku_count": len(all_uku_ids),
         "all_uku_ids": all_uku_ids,
+        "recommended_prerequisite_order": recommended_order or all_uku_ids,
         "uku_catalog": uku_catalog,
         "relations": relations,
         "equations_catalog": equations_catalog,
@@ -536,6 +704,116 @@ def build_plan_messages(
                     "table_ids": [],
                     "pedagogical_notes": "1-2 short sentences on teaching strategy",
                     "source_order_rationale": "1 short sentence explaining placement",
+                }
+            ],
+        },
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_plan_outline_messages(
+    *,
+    paper_title: str,
+    all_uku_ids: list[str],
+    target_unit_range: str,
+    uku_catalog: list[dict[str, Any]],
+    recommended_order: list[str],
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build Stage 3A messages for compact curriculum skeleton & UKU partition."""
+    first_id = all_uku_ids[0] if all_uku_ids else "UKU-0001"
+    last_id = all_uku_ids[-1] if all_uku_ids else "UKU-0001"
+    system = (
+        "You are designing the high-level curriculum outline for ArXtract (Stage 3A).\n"
+        f"Design {target_unit_range} cohesive learning units ordered for optimal learnability "
+        "(use `recommended_prerequisite_order` as a topological guide).\n"
+        f"STRICT PARTITION INVARIANT ({len(all_uku_ids)} IDs total: {first_id}..{last_id}): "
+        f"Every single ID in `all_uku_ids` MUST appear in `primary_uku_ids` of EXACTLY ONE unit in `units`.\n"
+        "Use sequential unit IDs: LU-01, LU-02, ...\n"
+        f"{_lang_instruction(output_language)}\n"
+        "Respond with ONLY a valid JSON object matching the schema."
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "expected_uku_count": len(all_uku_ids),
+        "all_uku_ids": all_uku_ids,
+        "recommended_prerequisite_order": recommended_order,
+        "uku_catalog": uku_catalog,
+        "required_json_schema": {
+            "learning_goal": "1-2 sentences",
+            "target_audience": "intended background level",
+            "prerequisites": ["prerequisite concept"],
+            "units": [
+                {
+                    "unit_id": "LU-01",
+                    "title": "unit title",
+                    "depth": "overview | detailed | deep_dive",
+                    "primary_uku_ids": ["UKU-0001"],
+                }
+            ],
+        },
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+    ]
+
+
+def build_plan_detail_messages(
+    *,
+    paper_title: str,
+    unit_skeletons: list[dict[str, Any]],
+    all_unit_ids: list[str],
+    uku_catalog: list[dict[str, Any]],
+    relations: list[Any],
+    equations_catalog: list[dict[str, Any]],
+    figures_catalog: list[dict[str, Any]],
+    tables_catalog: list[dict[str, Any]],
+    include_glossary: bool,
+    output_language: str,
+) -> list[dict[str, str]]:
+    """Build Stage 3B messages to populate objectives, media, notes, and glossary for unit skeletons."""
+    glossary_rule = (
+        "Populate `glossary` with up to 10 essential terms (citing `introduced_in_unit` from `all_unit_ids`)."
+        if include_glossary
+        else "Return `glossary: []` (glossary is handled in the primary batch)."
+    )
+    system = (
+        "You are enriching a curriculum outline for ArXtract (Stage 3B).\n"
+        "For EACH unit in `unit_skeletons`, output its `unit_id`, concise `objective`, "
+        "up to 3 `reference_uku_ids` (from `uku_catalog` outside that unit's primary UKUs), "
+        "relevant `equation_ids`, `figure_ids`, `table_ids` ONLY from the provided catalogs, "
+        "and concise 1-2 sentence `pedagogical_notes` and `source_order_rationale`.\n"
+        f"{glossary_rule}\n"
+        f"{_lang_instruction(output_language)}\n"
+        "Respond with ONLY a valid JSON object matching the schema."
+    )
+    user_payload = {
+        "paper_title": paper_title,
+        "all_unit_ids": all_unit_ids,
+        "unit_skeletons": unit_skeletons,
+        "uku_catalog": uku_catalog,
+        "relations": relations,
+        "equations_catalog": equations_catalog,
+        "figures_catalog": figures_catalog,
+        "tables_catalog": tables_catalog,
+        "required_json_schema": {
+            "glossary": [
+                {"term": "key term", "definition_hint": "concise 1-sentence hint", "introduced_in_unit": "LU-01"}
+            ],
+            "units": [
+                {
+                    "unit_id": "LU-01",
+                    "objective": "1-2 short sentences",
+                    "reference_uku_ids": ["UKU-0002"],
+                    "equation_ids": ["S3.E1"],
+                    "figure_ids": ["S3.F1"],
+                    "table_ids": [],
+                    "pedagogical_notes": "1-2 short sentences",
+                    "source_order_rationale": "1 short sentence",
                 }
             ],
         },

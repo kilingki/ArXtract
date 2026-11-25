@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
@@ -19,6 +21,8 @@ logger = logging.getLogger(__name__)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL | re.IGNORECASE)
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
 T = TypeVar("T")
+S = TypeVar("S")
+R = TypeVar("R")
 
 
 class LLMError(Exception):
@@ -146,16 +150,25 @@ class OpenAICompatibleLLMClient:
     def __init__(self, config: AppConfig, *, http_client: httpx.Client | None = None) -> None:
         self._config = config
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(timeout=httpx.Timeout(config.llm_timeout_sec))
+        limits = httpx.Limits(
+            max_connections=max(8, config.llm_concurrency * 2),
+            max_keepalive_connections=max(4, config.llm_concurrency),
+        )
+        self._client = http_client or httpx.Client(
+            timeout=httpx.Timeout(config.llm_timeout_sec),
+            limits=limits,
+        )
         self._records: list[LLMCallRecord] = []
+        self._records_lock = threading.Lock()
 
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
 
     def drain_records(self) -> list[LLMCallRecord]:
-        drained = list(self._records)
-        self._records.clear()
+        with self._records_lock:
+            drained = list(self._records)
+            self._records.clear()
         return drained
 
     def complete(
@@ -239,19 +252,20 @@ class OpenAICompatibleLLMClient:
         completion_tokens = _optional_int(usage, "completion_tokens")
         total_tokens = _optional_int(usage, "total_tokens")
 
-        self._records.append(
-            LLMCallRecord(
-                stage=stage,
-                label=label,
-                prompt_version=prompt_version,
-                model=self._config.llm_model,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-                duration_sec=duration,
-                finish_reason=finish_reason,
+        with self._records_lock:
+            self._records.append(
+                LLMCallRecord(
+                    stage=stage,
+                    label=label,
+                    prompt_version=prompt_version,
+                    model=self._config.llm_model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    duration_sec=duration,
+                    finish_reason=finish_reason,
+                )
             )
-        )
 
         if finish_reason == "length":
             raise LLMResponseTruncatedError(
@@ -276,6 +290,30 @@ class OpenAICompatibleLLMClient:
             duration_sec=duration,
             raw_response=raw,
         )
+
+
+def run_bounded(
+    items: Sequence[S],
+    worker: Callable[[S], R],
+    *,
+    max_workers: int,
+) -> list[R]:
+    """Run worker over items with bounded thread concurrency while preserving input order."""
+    if max_workers <= 1 or len(items) <= 1:
+        return [worker(item) for item in items]
+
+    results: list[R | None] = [None] * len(items)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+        future_to_idx = {executor.submit(worker, item): idx for idx, item in enumerate(items)}
+        try:
+            for future in concurrent.futures.as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                results[idx] = future.result()
+        except Exception:
+            for fut in future_to_idx:
+                fut.cancel()
+            raise
+    return [res for res in results]  # type: ignore[misc]
 
 
 def _truncate_for_feedback(text: str, *, head: int = 600, tail: int = 1000) -> str:
@@ -392,3 +430,26 @@ def complete_with_retry(
         return resp, result
 
     raise AssertionError("Unreachable retry loop exit")
+
+
+def run_bounded(
+    items: Sequence[S],
+    worker: Callable[[S], R],
+    *,
+    max_workers: int,
+) -> list[R]:
+    """Execute worker over items with bounded concurrency, preserving exact input order."""
+    if max_workers <= 1 or len(items) <= 1:
+        return [worker(item) for item in items]
+
+    results: list[R | None] = [None] * len(items)
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+        future_to_idx = {pool.submit(worker, item): idx for idx, item in enumerate(items)}
+        try:
+            for fut in as_completed(future_to_idx):
+                results[future_to_idx[fut]] = fut.result()
+        except Exception:
+            for fut in future_to_idx:
+                fut.cancel()
+            raise
+    return results  # type: ignore[return-value]

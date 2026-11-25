@@ -7,7 +7,7 @@ from collections import Counter
 from typing import Any
 
 from arxtract.config import AppConfig
-from arxtract.llm import LLMClient, LLMValidationError, complete_with_retry, parse_json_response
+from arxtract.llm import LLMClient, LLMValidationError, complete_with_retry, parse_json_response, run_bounded
 from arxtract.prompts import (
     PROMPT_VERSIONS,
     REVIEW_GLOBAL_JSON_SCHEMA,
@@ -709,18 +709,23 @@ def run_review(
 
     det_result, det_issues = _run_deterministic_checks(paper, unified, plan, drafts)
 
-    unit_llm_issues: dict[str, list[ReviewIssue]] = {}
-    for draft in drafts:
-        planned = plan_by_id[draft.unit_id]
-        unit_llm_issues[draft.unit_id] = _review_single_unit_with_llm(
-            paper,
-            unified,
-            planned,
-            draft,
-            llm,
-            config,
-            label_prefix="unit",
-        )
+    unit_review_pairs = run_bounded(
+        drafts,
+        lambda d: (
+            d.unit_id,
+            _review_single_unit_with_llm(
+                paper,
+                unified,
+                plan_by_id[d.unit_id],
+                d,
+                llm,
+                config,
+                label_prefix="unit",
+            ),
+        ),
+        max_workers=config.llm_concurrency,
+    )
+    unit_llm_issues: dict[str, list[ReviewIssue]] = dict(unit_review_pairs)
 
     initial_unit_and_det_issues = [
         *det_issues,
@@ -859,20 +864,23 @@ def run_review(
         final_det_result, post_det_issues = _run_deterministic_checks(
             paper, unified, plan, updated_drafts
         )
-        post_revised_unit_issues: list[ReviewIssue] = []
         updated_by_id = {d.unit_id: d for d in updated_drafts}
-        for uid in revised_unit_ids:
-            post_revised_unit_issues.extend(
-                _review_single_unit_with_llm(
-                    paper,
-                    unified,
-                    plan_by_id[uid],
-                    updated_by_id[uid],
-                    llm,
-                    config,
-                    label_prefix="recheck",
-                )
-            )
+        recheck_lists = run_bounded(
+            revised_unit_ids,
+            lambda uid: _review_single_unit_with_llm(
+                paper,
+                unified,
+                plan_by_id[uid],
+                updated_by_id[uid],
+                llm,
+                config,
+                label_prefix="recheck",
+            ),
+            max_workers=config.llm_concurrency,
+        )
+        post_revised_unit_issues: list[ReviewIssue] = [
+            iss for unit_issues in recheck_lists for iss in unit_issues
+        ]
 
         kept_initial_unit_llm = [
             iss

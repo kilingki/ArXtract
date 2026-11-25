@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,20 @@ from typing import Any
 from arxtract.config import AppConfig
 from arxtract.llm import LLMResponse
 from arxtract.pipeline import ArXtractPipeline, StageExecutionError
-from arxtract.schemas import DimensionAssessment, LLMCallRecord, ReviewIssue
+from arxtract.schemas import (
+    DimensionAssessment,
+    ExtractedKnowledge,
+    ExtractedKnowledgeUnit,
+    KnowledgeRelation,
+    LLMCallRecord,
+    Paragraph,
+    ReviewIssue,
+    Section,
+    StructuredPaper,
+    Table,
+    UnifiedKnowledge,
+    UnifiedKnowledgeUnit,
+)
 from arxtract.stages.review import (
     _build_final_assessments,
     _equation_present,
@@ -47,11 +61,13 @@ class MockLLMClient:
         self.calls: list[tuple[str, str]] = []
         self.recorded_requests: list[tuple[str, str, list[dict[str, str]], dict[str, Any]]] = []
         self._records: list[LLMCallRecord] = []
+        self._lock = threading.Lock()
 
     def drain_records(self) -> list[LLMCallRecord]:
-        drained = list(self._records)
-        self._records.clear()
-        return drained
+        with self._lock:
+            drained = list(self._records)
+            self._records.clear()
+            return drained
 
     def complete(
         self,
@@ -67,24 +83,25 @@ class MockLLMClient:
         label: str = "",
         prompt_version: str = "",
     ) -> LLMResponse:
-        self.calls.append((stage, label))
         payload = json.loads(messages[1]["content"])
-        self.recorded_requests.append((stage, label, messages, payload))
         base_label = re.sub(r":retry\d+$", "", label)
-        content = self._dispatch(stage, base_label, label, payload)
-        self._records.append(
-            LLMCallRecord(
-                stage=stage,
-                label=label,
-                prompt_version=prompt_version,
-                model="mock-qwen3.8-27b",
-                prompt_tokens=100,
-                completion_tokens=50,
-                total_tokens=150,
-                duration_sec=0.01,
-                finish_reason="stop",
+        with self._lock:
+            self.calls.append((stage, label))
+            self.recorded_requests.append((stage, label, messages, payload))
+            content = self._dispatch(stage, base_label, label, payload)
+            self._records.append(
+                LLMCallRecord(
+                    stage=stage,
+                    label=label,
+                    prompt_version=prompt_version,
+                    model="mock-qwen3.8-27b",
+                    prompt_tokens=100,
+                    completion_tokens=50,
+                    total_tokens=150,
+                    duration_sec=0.01,
+                    finish_reason="stop",
+                )
             )
-        )
         return LLMResponse(
             content=content,
             finish_reason="stop",
@@ -139,6 +156,21 @@ class MockLLMClient:
             if self.fail_integrate_label == label:
                 self.fail_integrate_label = None
                 return "{broken integrate batch"
+            if label.startswith("global-dedup"):
+                return json.dumps({"duplicate_groups": []})
+            if label.startswith("global-relations"):
+                units = payload["units"]
+                rels = []
+                if len(units) >= 2:
+                    rels.append(
+                        {
+                            "from_id": units[0]["uku_id"],
+                            "to_id": units[1]["uku_id"],
+                            "relation": "prerequisite_of",
+                            "description": "Precedes in learning order.",
+                        }
+                    )
+                return json.dumps({"relations": rels})
             if label == "global-consolidate":
                 units = payload["units"]
                 rels = []
@@ -183,6 +215,54 @@ class MockLLMClient:
             return json.dumps({"units": merged_units, "merge_notes": notes})
 
         if stage == "plan":
+            if label == "plan-outline":
+                ukus = payload["uku_catalog"]
+                mid = max(1, len(ukus) // 2)
+                return json.dumps(
+                    {
+                        "learning_goal": "Master synthetic long paper.",
+                        "target_audience": "ML practitioners",
+                        "prerequisites": ["Linear algebra"],
+                        "units": [
+                            {
+                                "unit_id": "LU-01",
+                                "title": "Foundations",
+                                "depth": "overview",
+                                "primary_uku_ids": [u["uku_id"] for u in ukus[:mid]],
+                            },
+                            {
+                                "unit_id": "LU-02",
+                                "title": "Core & Experiments",
+                                "depth": "deep_dive",
+                                "primary_uku_ids": [u["uku_id"] for u in ukus[mid:]],
+                            },
+                        ],
+                    }
+                )
+            if label.startswith("plan-detail"):
+                skels = payload["unit_skeletons"]
+                return json.dumps(
+                    {
+                        "glossary": (
+                            [{"term": "SFK", "definition_hint": "Kernel", "introduced_in_unit": skels[0]["unit_id"]}]
+                            if skels and skels[0]["unit_id"] == "LU-01"
+                            else []
+                        ),
+                        "units": [
+                            {
+                                "unit_id": s["unit_id"],
+                                "objective": f"Learn {s['title']}",
+                                "reference_uku_ids": [],
+                                "equation_ids": [],
+                                "figure_ids": [],
+                                "table_ids": [],
+                                "pedagogical_notes": "Explain step by step.",
+                                "source_order_rationale": "Follows prerequisite order.",
+                            }
+                            for s in skels
+                        ],
+                    }
+                )
             ukus = payload["uku_catalog"]
             mid = max(1, len(ukus) // 2)
             bg_ukus = [u for u in ukus if u["topic"] != "Sparse Flash Kernel"]
@@ -672,6 +752,237 @@ class TestPipeline(unittest.TestCase):
             )
         self.assertIn("Near error:", str(ctx.exception))
         self.assertIn('broken "quote" here', str(ctx.exception))
+
+    def test_parse_draft_output_recovers_missing_outer_brace_and_hints_on_eof(self) -> None:
+        from arxtract.llm import LLMProtocolError
+        from arxtract.stages.write import parse_draft_output
+
+        missing_outer = (
+            "## Unit\n\nBody [S1.p1].\n\n<!-- ARXTRACT_META\n"
+            '{"covered_uku_ids": ["UKU-0001"], "cited_source_locs": ["S1.p1"], '
+            '"used_equations": [], "used_figures": [], "used_tables": [], '
+            '"context_summary": "Summary.", "defined_terms": {"Self-Attention": "Mechanism"}\n'
+            "-->"
+        )
+        markdown, meta = parse_draft_output(
+            missing_outer,
+            unit_id="LU-01",
+            required_primary_ukus={"UKU-0001"},
+            all_valid_ukus={"UKU-0001"},
+            valid_locs={"S1.p1"},
+            valid_eqs=set(),
+            valid_figs=set(),
+            valid_tbls=set(),
+        )
+        self.assertIn("Body [S1.p1].", markdown)
+        self.assertEqual(meta.defined_terms, {"Self-Attention": "Mechanism"})
+
+        truncated_eof = (
+            "## Unit\n\nBody.\n\n<!-- ARXTRACT_META\n"
+            '{"covered_uku_ids": ["UKU-0001"], "defined_terms": {"Term": "Def"\n'
+            "-->"
+        )
+        with self.assertRaises(LLMProtocolError) as ctx:
+            parse_draft_output(
+                truncated_eof,
+                unit_id="LU-01",
+                required_primary_ukus={"UKU-0001"},
+                all_valid_ukus={"UKU-0001"},
+                valid_locs={"S1.p1"},
+                valid_eqs=set(),
+                valid_figs=set(),
+                valid_tbls=set(),
+            )
+        self.assertIn("Ensure all opening '{' and '[' brackets are closed", str(ctx.exception))
+
+    def test_extract_merges_small_subsections_and_maps_crossref_media(self) -> None:
+        from arxtract.stages.extract import build_extraction_chunks, run_extract
+
+        paper = StructuredPaper(
+            paper_id="2401.00002",
+            arxiv_id="2401.00002",
+            source_url="https://arxiv.org/html/2401.00002",
+            html_url="https://arxiv.org/html/2401.00002",
+            title="Cross-Ref Test",
+            sections=[
+                Section(
+                    section_id="S1",
+                    level=1,
+                    title="Intro",
+                    path=["Intro"],
+                    paragraphs=[Paragraph(loc_id="S1.p1", section_id="S1", text="A" * 520)],
+                ),
+                Section(
+                    section_id="S1.SS1",
+                    level=2,
+                    title="Sub 1",
+                    path=["Intro", "Sub 1"],
+                    paragraphs=[Paragraph(loc_id="S1.SS1.p1", section_id="S1.SS1", text="B" * 520)],
+                ),
+                Section(
+                    section_id="S1.SS2",
+                    level=2,
+                    title="Sub 2",
+                    path=["Intro", "Sub 2"],
+                    paragraphs=[
+                        Paragraph(
+                            loc_id="S1.SS2.p1",
+                            section_id="S1.SS2",
+                            text="See Table 1 for details.",
+                            ref_targets=["S1.T1"],
+                        )
+                    ],
+                ),
+            ],
+            tables=[
+                Table(
+                    table_id="S1.T1",
+                    label="Table 1",
+                    caption="Results",
+                    rows=[["A", "1"]],
+                    markdown_table="| A | 1 |",
+                    section_id="S1",
+                )
+            ],
+        )
+        # Small chunk_max_chars splits S1 group into 2 chunks, but Table 1 is referenced in S1.SS2.p1 (chunk 2).
+        chunks = build_extraction_chunks(paper, chunk_max_chars=900)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0].allowed_tables, [])
+        self.assertEqual(chunks[1].allowed_tables, ["S1.T1"])
+
+        # Large chunk_max_chars merges all 3 subsections into 1 chunk while preserving leaf section_id per EKU.
+        merged_chunks = build_extraction_chunks(paper, chunk_max_chars=7500)
+        self.assertEqual(len(merged_chunks), 1)
+        extracted = run_extract(paper, MockLLMClient(), AppConfig(chunk_max_chars=7500))
+        self.assertEqual(extracted.chunk_count, 1)
+        self.assertEqual(extracted.units[0].section_id, "S1")
+
+    def test_integrate_skips_singleton_llm_calls_and_scales_hierarchically(self) -> None:
+        from arxtract.stages.integrate import build_integration_batches, run_integrate
+
+        ekus = [
+            ExtractedKnowledgeUnit(
+                eku_id=f"EKU-{i:04d}",
+                chunk_id=f"S{i}#1",
+                section_id=f"S{i}",
+                category="method_architecture" if i % 2 == 0 else "experiment_result",
+                topic=f"Itemtopic{i} Variant{i*7}",
+                title=f"Modulelabel{i} Spec{i*13}",
+                summary=f"Summary{i} entry{i*19}.",
+                key_points=[f"Observation{i} metric{i*17}"],
+                source_locs=[f"S{i}.p1"],
+                claim_type="paper_claim",
+            )
+            for i in range(1, 101)
+        ]
+        batches = build_integration_batches(ekus, max_units=12, max_chars=9000)
+        self.assertEqual(len(batches), 100)
+        self.assertTrue(all(len(b) == 1 for b in batches))
+
+        paper = StructuredPaper(
+            paper_id="2401.00099",
+            arxiv_id="2401.00099",
+            source_url="https://arxiv.org/html/2401.00099",
+            html_url="https://arxiv.org/html/2401.00099",
+            title="Long Paper",
+            sections=[
+                Section(
+                    section_id=f"S{i}",
+                    level=1,
+                    title=f"Sec {i}",
+                    paragraphs=[Paragraph(loc_id=f"S{i}.p1", section_id=f"S{i}", text=f"Para {i}")],
+                )
+                for i in range(1, 101)
+            ],
+        )
+        mock = MockLLMClient()
+        unified = run_integrate(
+            paper,
+            ExtractedKnowledge(paper_id="2401.00099", chunk_count=100, units=ekus),
+            mock,
+            AppConfig(integrate_split_threshold=45, llm_concurrency=3),
+        )
+        self.assertEqual(len(unified.units), 100)
+        self.assertEqual({eid for u in unified.units for eid in u.source_eku_ids}, {u.eku_id for u in ekus})
+        int_labels = [lbl for st, lbl in mock.calls if st == "integrate"]
+        self.assertTrue(any(lbl.startswith("global-dedup") for lbl in int_labels))
+        self.assertTrue(any(lbl.startswith("global-relations") for lbl in int_labels))
+        self.assertFalse(any(lbl.startswith("batch-") for lbl in int_labels))
+
+    def test_plan_topological_order_and_split_planning(self) -> None:
+        from arxtract.stages.plan import compute_prerequisite_order, run_plan
+
+        ukus = [
+            UnifiedKnowledgeUnit(
+                uku_id=f"UKU-{i:04d}",
+                category="experiment_result" if i == 1 else "background_definition",
+                topic=f"Topic {i}",
+                title=f"Title {i}",
+                summary=f"Summary {i}",
+                claim_type="paper_claim",
+                source_eku_ids=[f"EKU-{i:04d}"],
+                source_locs=["S1.p1"],
+            )
+            for i in range(1, 61)
+        ]
+        # Force UKU-0002 as prerequisite of UKU-0001 and include a 2-node cycle (3 <-> 4) to test cycle safety.
+        rels = [
+            KnowledgeRelation(from_id="UKU-0002", to_id="UKU-0001", relation="prerequisite_of", description="req"),
+            KnowledgeRelation(from_id="UKU-0003", to_id="UKU-0004", relation="prerequisite_of", description="c1"),
+            KnowledgeRelation(from_id="UKU-0004", to_id="UKU-0003", relation="prerequisite_of", description="c2"),
+        ]
+        unified = UnifiedKnowledge(paper_id="2401.00060", units=ukus, relations=rels)
+        order = compute_prerequisite_order(unified)
+        self.assertEqual(len(order), 60)
+        self.assertEqual(set(order), {u.uku_id for u in ukus})
+        self.assertLess(order.index("UKU-0002"), order.index("UKU-0001"))
+
+        paper = StructuredPaper(
+            paper_id="2401.00060",
+            arxiv_id="2401.00060",
+            source_url="https://arxiv.org/html/2401.00060",
+            html_url="https://arxiv.org/html/2401.00060",
+            title="Long Plan Paper",
+            sections=[Section(section_id="S1", level=1, title="S1", paragraphs=[Paragraph(loc_id="S1.p1", section_id="S1", text="P")])],
+        )
+        mock = MockLLMClient()
+        plan = run_plan(paper, unified, mock, AppConfig(plan_split_threshold=40, llm_concurrency=2))
+        plan_labels = [lbl for st, lbl in mock.calls if st == "plan"]
+        self.assertIn("plan-outline", plan_labels)
+        self.assertTrue(any(lbl.startswith("plan-detail") for lbl in plan_labels))
+        assigned = [uid for u in plan.units for uid in u.primary_uku_ids]
+        self.assertEqual(len(assigned), 60)
+        self.assertEqual(set(assigned), {u.uku_id for u in ukus})
+
+    def test_concurrency_one_and_three_produce_identical_outputs(self) -> None:
+        from arxtract.storage import compute_hash
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = ArXtractPipeline(AppConfig(data_dir=Path(tmp) / "c1", llm_concurrency=1), llm_client=MockLLMClient())
+            p3 = ArXtractPipeline(AppConfig(data_dir=Path(tmp) / "c3", llm_concurrency=3), llm_client=MockLLMClient())
+            p1.run("2401.00001", html_file=FIXTURE_PATH)
+            p3.run("2401.00001", html_file=FIXTURE_PATH)
+
+            s1 = PaperStore(Path(tmp) / "c1", "2401.00001")
+            s3 = PaperStore(Path(tmp) / "c3", "2401.00001")
+            self.assertEqual(
+                compute_hash(s1.load_extracted().model_dump(mode="json")),
+                compute_hash(s3.load_extracted().model_dump(mode="json")),
+            )
+            self.assertEqual(
+                compute_hash(s1.load_unified().model_dump(mode="json")),
+                compute_hash(s3.load_unified().model_dump(mode="json")),
+            )
+            self.assertEqual(
+                compute_hash(s1.load_plan().model_dump(mode="json")),
+                compute_hash(s3.load_plan().model_dump(mode="json")),
+            )
+            self.assertEqual(s1.load_final_markdown(), s3.load_final_markdown())
+            self.assertEqual(
+                compute_hash(s1.load_review_report().model_dump(mode="json")),
+                compute_hash(s3.load_review_report().model_dump(mode="json")),
+            )
 
 
 if __name__ == "__main__":

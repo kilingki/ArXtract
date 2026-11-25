@@ -59,6 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--force", action="store_true", help="Re-run from --from-stage (or parse) ignoring cache")
     run_p.add_argument("--html-file", type=Path, default=None, help="Read local LaTeXML HTML file instead of fetching")
     run_p.add_argument("--language", choices=["ko", "en"], default=None, help="Override output language")
+    run_p.add_argument("--concurrency", type=int, default=None, help="Override bounded LLM concurrency (1-8)")
     run_p.add_argument("--data-dir", type=Path, default=None, help="Override data directory")
 
     status_p = sub.add_parser("status", help="Show stage execution status and telemetry for a paper")
@@ -88,6 +89,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     config = AppConfig.from_env()
     if args.language is not None:
         config = replace(config, output_language=args.language)
+    if args.concurrency is not None:
+        config = replace(config, llm_concurrency=args.concurrency)
     if args.data_dir is not None:
         config = replace(config, data_dir=args.data_dir)
 
