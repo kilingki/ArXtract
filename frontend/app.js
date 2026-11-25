@@ -4,7 +4,244 @@
   const filterEl = document.getElementById("paper-filter");
   const refreshBtn = document.getElementById("refresh");
 
+  const analyzeForm = document.getElementById("analyze-form");
+  const arxivUrlInput = document.getElementById("arxiv-url-input");
+  const analyzeSubmitBtn = document.getElementById("analyze-submit");
+  const newVersionInput = document.getElementById("analyze-new-version");
+  const labelInput = document.getElementById("analyze-label");
+  const forceInput = document.getElementById("analyze-force");
+  const feedbackEl = document.getElementById("analyze-feedback");
+  const jobsSection = document.getElementById("jobs-section");
+  const jobsCountEl = document.getElementById("jobs-active-count");
+  const jobsListEl = document.getElementById("jobs-list");
+
+  const STAGE_LABELS = [
+    ["parse", "파싱"],
+    ["extract", "추출"],
+    ["integrate", "통합"],
+    ["plan", "설계"],
+    ["write", "집필"],
+    ["review", "리뷰"],
+  ];
+
   let allPapers = [];
+  let allJobs = [];
+  let activeJobIds = new Set();
+  let pollTimer = null;
+
+  function setFeedback(text, kind) {
+    if (!feedbackEl) return;
+    feedbackEl.textContent = text || "";
+    feedbackEl.className = kind ? `status-line status-${kind}` : "status-line";
+  }
+
+  function jobStatusBadge(status) {
+    if (status === "running") return { text: "분석 중", cls: "badge-running" };
+    if (status === "queued") return { text: "대기 중", cls: "badge-queued" };
+    if (status === "completed") return { text: "완료", cls: "badge-pass" };
+    if (status === "failed") return { text: "실패", cls: "badge-fail" };
+    if (status === "cancelled") return { text: "취소됨", cls: "badge-muted" };
+    return { text: status || "-", cls: "badge-muted" };
+  }
+
+  function renderJobs() {
+    if (!jobsSection || !jobsListEl) return;
+    if (!allJobs.length) {
+      jobsSection.hidden = true;
+      jobsListEl.textContent = "";
+      if (jobsCountEl) jobsCountEl.hidden = true;
+      return;
+    }
+
+    jobsSection.hidden = false;
+    const activeCount = allJobs.filter((j) => j.status === "queued" || j.status === "running").length;
+    if (jobsCountEl) {
+      if (activeCount > 0) {
+        jobsCountEl.hidden = false;
+        jobsCountEl.textContent = `진행·대기 ${activeCount}건`;
+      } else {
+        jobsCountEl.hidden = true;
+      }
+    }
+
+    jobsListEl.textContent = "";
+    for (const job of allJobs) {
+      const li = document.createElement("li");
+      li.className = "job-card";
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "card-meta-row";
+
+      const arxivPill = document.createElement("span");
+      arxivPill.className = "arxiv-pill";
+      arxivPill.textContent = `arXiv:${job.arxiv_id}`;
+      metaRow.appendChild(arxivPill);
+
+      const verPill = document.createElement("span");
+      verPill.className = "version-pill";
+      verPill.textContent = job.label ? `${job.version_id} · ${job.label}` : job.version_id;
+      metaRow.appendChild(verPill);
+
+      const badge = jobStatusBadge(job.status);
+      const badgeEl = document.createElement("span");
+      badgeEl.className = `review-badge ${badge.cls}`;
+      badgeEl.textContent = badge.text;
+      metaRow.appendChild(badgeEl);
+
+      li.appendChild(metaRow);
+
+      const title = document.createElement("p");
+      title.className = "job-title";
+      title.textContent = job.paper_title || job.arxiv_input;
+      li.appendChild(title);
+
+      const track = document.createElement("div");
+      track.className = "stage-track";
+      const stages = job.stages || {};
+      for (const [key, label] of STAGE_LABELS) {
+        const st = stages[key] || "pending";
+        const chip = document.createElement("span");
+        chip.className = `stage-chip stage-${st}`;
+        chip.textContent = label;
+        track.appendChild(chip);
+      }
+      li.appendChild(track);
+
+      if (job.status === "failed" && job.error_message) {
+        const errEl = document.createElement("p");
+        errEl.className = "job-error";
+        errEl.textContent = job.error_type ? `${job.error_type}: ${job.error_message}` : job.error_message;
+        li.appendChild(errEl);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "card-actions";
+      if (job.status === "queued") {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.textContent = "대기 취소";
+        cancelBtn.addEventListener("click", () => cancelJob(job.job_id, cancelBtn));
+        actions.appendChild(cancelBtn);
+      } else if (job.status === "completed" && job.readable) {
+        const pid = encodeURIComponent(job.paper_id);
+        const vq = `?version=${encodeURIComponent(job.version_id)}`;
+        const readLink = document.createElement("a");
+        readLink.className = "action-btn primary";
+        readLink.href = `/papers/${pid}${vq}`;
+        readLink.textContent = "읽기";
+        actions.appendChild(readLink);
+      }
+      if (actions.childElementCount > 0) {
+        li.appendChild(actions);
+      }
+
+      jobsListEl.appendChild(li);
+    }
+  }
+
+  function scheduleJobPoll() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    const hasActive = allJobs.some((j) => j.status === "queued" || j.status === "running");
+    if (hasActive && document.visibilityState === "visible") {
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        loadJobs();
+      }, 3000);
+    }
+  }
+
+  async function loadJobs() {
+    if (!jobsSection) return;
+    try {
+      const res = await fetch("/api/jobs", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const nextJobs = Array.isArray(data.jobs) ? data.jobs : [];
+      const nextActive = new Set(
+        nextJobs.filter((j) => j.status === "queued" || j.status === "running").map((j) => j.job_id)
+      );
+      const finishedJob = [...activeJobIds].some((id) => !nextActive.has(id));
+      allJobs = nextJobs;
+      activeJobIds = nextActive;
+      renderJobs();
+      scheduleJobPoll();
+      if (finishedJob) {
+        loadPapers();
+      }
+    } catch (_err) {
+      scheduleJobPoll();
+    }
+  }
+
+  async function cancelJob(jobId, btnEl) {
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: "POST",
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setFeedback(`취소하지 못했습니다 (${body.detail || res.status}).`, "error");
+      } else {
+        setFeedback("대기 중인 작업을 취소했습니다.", "ok");
+      }
+    } catch (err) {
+      setFeedback(`취소 요청 실패 (${err.message}).`, "error");
+    } finally {
+      await loadJobs();
+    }
+  }
+
+  async function submitJob(event) {
+    event.preventDefault();
+    if (!arxivUrlInput || !analyzeSubmitBtn) return;
+    const rawUrl = arxivUrlInput.value.trim();
+    if (!rawUrl) {
+      setFeedback("arXiv URL 또는 ID를 입력해 주세요.", "error");
+      return;
+    }
+
+    analyzeSubmitBtn.disabled = true;
+    setFeedback("분석 작업을 등록하는 중...", "");
+    try {
+      const payload = {
+        arxiv_url: rawUrl,
+        new_version: Boolean(newVersionInput && newVersionInput.checked),
+        label: labelInput ? labelInput.value.trim() || null : null,
+        force: Boolean(forceInput && forceInput.checked),
+      };
+      const res = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 202 && body.job) {
+        const j = body.job;
+        arxivUrlInput.value = "";
+        if (labelInput) labelInput.value = "";
+        setFeedback(
+          `분석 큐에 등록했습니다 (arXiv:${j.arxiv_id} · ${j.version_id}). 순차 실행되며 진행률이 아래에 표시됩니다.`,
+          "ok"
+        );
+        await loadJobs();
+      } else if (res.status === 409) {
+        setFeedback("이미 대기 중이거나 실행 중인 작업이 있습니다.", "error");
+        await loadJobs();
+      } else {
+        setFeedback(body.detail || `요청을 처리하지 못했습니다 (HTTP ${res.status}).`, "error");
+      }
+    } catch (err) {
+      setFeedback(`분석 요청 실패 (${err.message}).`, "error");
+    } finally {
+      analyzeSubmitBtn.disabled = false;
+    }
+  }
 
   function reviewBadge(ver) {
     if (!ver.readable) {
@@ -215,14 +452,28 @@
     }
   }
 
+  if (analyzeForm) {
+    analyzeForm.addEventListener("submit", submitJob);
+  }
   filterEl.addEventListener("input", render);
-  refreshBtn.addEventListener("click", loadPapers);
-  window.addEventListener("online", loadPapers);
+  refreshBtn.addEventListener("click", () => {
+    loadPapers();
+    loadJobs();
+  });
+  window.addEventListener("online", () => {
+    loadPapers();
+    loadJobs();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       loadPapers();
+      loadJobs();
+    } else if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
     }
   });
 
   loadPapers();
+  loadJobs();
 })();

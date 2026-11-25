@@ -211,7 +211,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     config = AppConfig.from_env()
     data_dir = args.data_dir if args.data_dir is not None else config.data_dir
-    app = create_app(data_dir=data_dir)
+    app = create_app(data_dir=data_dir, config=config)
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
 

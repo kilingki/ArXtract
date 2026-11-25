@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -409,6 +411,228 @@ class TestWebPWA(unittest.TestCase):
             self.assertIn("2401.00001-v1", r_pdf_v1.headers["content-disposition"])
             self.assertIn("2401.00001-v2", r_pdf_v2.headers["content-disposition"])
             self.assertEqual(len(fetcher.calls), 1)
+
+    def test_job_queue_submit_sequential_execution_and_stage_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            started_1 = threading.Event()
+            release_1 = threading.Event()
+            lock = threading.Lock()
+            active = 0
+            max_active = 0
+            order: list[str] = []
+
+            def fake_runner(job, cfg):
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                    order.append(job.paper_id)
+                try:
+                    if job.paper_id == "2401.00001":
+                        store = _seed_sample_paper(cfg.data_dir, job.paper_id, with_final=False)
+                        manifest = store.load_manifest()
+                        manifest.stages["extract"].status = "running"
+                        store.save_manifest(manifest)
+                        started_1.set()
+                        self.assertTrue(release_1.wait(timeout=5.0))
+                        _seed_sample_paper(cfg.data_dir, job.paper_id, with_final=True)
+                        return store.load_manifest()
+                    store = _seed_sample_paper(cfg.data_dir, job.paper_id, title="Second Paper", with_final=True)
+                    return store.load_manifest()
+                finally:
+                    with lock:
+                        active -= 1
+
+            app = create_app(data_dir, frontend_dir=DEFAULT_FRONTEND_DIR, pipeline_runner=fake_runner)
+            with TestClient(app) as client:
+                r_home = client.get("/")
+                self.assertEqual(r_home.status_code, 200)
+                self.assertIn('id="analyze-form"', r_home.text)
+                self.assertIn('id="arxiv-url-input"', r_home.text)
+                self.assertIn('id="jobs-list"', r_home.text)
+
+                r_j1 = client.post("/api/jobs", json={"arxiv_url": "2401.00001", "label": "P1-B"})
+                self.assertEqual(r_j1.status_code, 202)
+                self.assertEqual(r_j1.headers["cache-control"], "no-store")
+                j1 = r_j1.json()["job"]
+                self.assertEqual(j1["paper_id"], "2401.00001")
+                self.assertEqual(j1["version_id"], "v1")
+
+                self.assertTrue(started_1.wait(timeout=5.0))
+                r_j2 = client.post("/api/jobs", json={"arxiv_url": "https://arxiv.org/abs/2401.00002"})
+                self.assertEqual(r_j2.status_code, 202)
+                j2 = r_j2.json()["job"]
+
+                # While j1 is blocked in extract, j2 stays queued and stage progress is visible.
+                live_j1 = client.get(f"/api/jobs/{j1['job_id']}").json()["job"]
+                live_j2 = client.get(f"/api/jobs/{j2['job_id']}").json()["job"]
+                self.assertEqual(live_j1["status"], "running")
+                self.assertEqual(live_j1["stages"]["parse"], "completed")
+                self.assertEqual(live_j1["stages"]["extract"], "running")
+                self.assertEqual(live_j1["current_stage"], "extract")
+                self.assertEqual(live_j2["status"], "queued")
+
+                release_1.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    listing = client.get("/api/jobs").json()
+                    statuses = {item["job_id"]: item for item in listing["jobs"]}
+                    if (
+                        statuses[j1["job_id"]]["status"] == "completed"
+                        and statuses[j2["job_id"]]["status"] == "completed"
+                    ):
+                        break
+                    time.sleep(0.05)
+
+                final_j1 = client.get(f"/api/jobs/{j1['job_id']}").json()["job"]
+                final_j2 = client.get(f"/api/jobs/{j2['job_id']}").json()["job"]
+                self.assertEqual(final_j1["status"], "completed")
+                self.assertTrue(final_j1["readable"])
+                self.assertEqual(final_j2["status"], "completed")
+                self.assertTrue(final_j2["readable"])
+                self.assertEqual(max_active, 1)
+                self.assertEqual(order, ["2401.00001", "2401.00002"])
+
+                papers = {p["paper_id"]: p for p in client.get("/api/papers").json()["papers"]}
+                self.assertEqual(set(papers), {"2401.00001", "2401.00002"})
+
+    def test_job_queue_validation_duplicate_guard_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            started_1 = threading.Event()
+            release_1 = threading.Event()
+            executed: list[str] = []
+
+            def fake_runner(job, cfg):
+                executed.append(job.paper_id)
+                if job.paper_id == "2401.00001":
+                    started_1.set()
+                    self.assertTrue(release_1.wait(timeout=5.0))
+                store = _seed_sample_paper(cfg.data_dir, job.paper_id, with_final=True)
+                return store.load_manifest()
+
+            app = create_app(data_dir, frontend_dir=DEFAULT_FRONTEND_DIR, pipeline_runner=fake_runner)
+            with TestClient(app) as client:
+                bad = client.post("/api/jobs", json={"arxiv_url": "not-an-arxiv-url"})
+                self.assertEqual(bad.status_code, 400)
+                self.assertEqual(bad.headers["cache-control"], "no-store")
+
+                j1 = client.post("/api/jobs", json={"arxiv_url": "2401.00001"}).json()["job"]
+                self.assertTrue(started_1.wait(timeout=5.0))
+
+                dup = client.post("/api/jobs", json={"arxiv_url": "https://arxiv.org/html/2401.00001"})
+                self.assertEqual(dup.status_code, 409)
+                self.assertEqual(dup.json()["detail"], "duplicate_active_job")
+                self.assertEqual(dup.json()["active_job_id"], j1["job_id"])
+
+                j2 = client.post("/api/jobs", json={"arxiv_url": "2401.00002"}).json()["job"]
+                cancel_running = client.post(f"/api/jobs/{j1['job_id']}/cancel")
+                self.assertEqual(cancel_running.status_code, 409)
+                self.assertEqual(cancel_running.json()["detail"], "job_not_cancellable")
+
+                cancel_queued = client.post(f"/api/jobs/{j2['job_id']}/cancel")
+                self.assertEqual(cancel_queued.status_code, 200)
+                self.assertEqual(cancel_queued.json()["job"]["status"], "cancelled")
+
+                self.assertEqual(client.get("/api/jobs/missing-job").status_code, 404)
+                self.assertEqual(client.get("/api/jobs/bad$id").status_code, 400)
+
+                release_1.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if client.get(f"/api/jobs/{j1['job_id']}").json()["job"]["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+
+                self.assertEqual(executed, ["2401.00001"])
+
+    def test_job_queue_failure_restart_recovery_and_new_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+
+            def runner_1(job, cfg):
+                if job.paper_id == "2401.00001":
+                    raise RuntimeError("simulated boom")
+                store = _seed_sample_paper(cfg.data_dir, job.paper_id, with_final=True)
+                return store.load_manifest()
+
+            app1 = create_app(data_dir, frontend_dir=DEFAULT_FRONTEND_DIR, pipeline_runner=runner_1)
+            with TestClient(app1) as client1:
+                j1 = client1.post("/api/jobs", json={"arxiv_url": "2401.00001"}).json()["job"]
+                j2 = client1.post("/api/jobs", json={"arxiv_url": "2401.00002"}).json()["job"]
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    s1 = client1.get(f"/api/jobs/{j1['job_id']}").json()["job"]
+                    s2 = client1.get(f"/api/jobs/{j2['job_id']}").json()["job"]
+                    if s1["status"] == "failed" and s2["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+
+                s1 = client1.get(f"/api/jobs/{j1['job_id']}").json()["job"]
+                s2 = client1.get(f"/api/jobs/{j2['job_id']}").json()["job"]
+                self.assertEqual(s1["status"], "failed")
+                self.assertEqual(s1["error_type"], "RuntimeError")
+                self.assertIn("simulated boom", s1["error_message"])
+                self.assertEqual(s2["status"], "completed")
+
+            # Seed a stale 'running' record to simulate an ungraceful server restart.
+            jobs_file = data_dir / "jobs" / "jobs.json"
+            payload = json.loads(jobs_file.read_text(encoding="utf-8"))
+            payload["jobs"].append(
+                {
+                    "job_id": "job-20261125T000000-stale01",
+                    "arxiv_input": "2401.00002",
+                    "arxiv_id": "2401.00002",
+                    "paper_id": "2401.00002",
+                    "html_url": "https://arxiv.org/html/2401.00002",
+                    "version_id": "v1",
+                    "label": None,
+                    "force": False,
+                    "status": "running",
+                    "created_at": "2026-11-25T00:00:00+00:00",
+                    "started_at": "2026-11-25T00:00:01+00:00",
+                    "finished_at": None,
+                    "updated_at": "2026-11-25T00:00:01+00:00",
+                    "error_type": None,
+                    "error_message": None,
+                }
+            )
+            jobs_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+            def runner_2(job, cfg):
+                if job.version_id == "v1":
+                    store = _seed_sample_paper(cfg.data_dir, job.paper_id, with_final=True)
+                    return store.load_manifest()
+                v1_store = PaperStore(cfg.data_dir, job.paper_id, version_id="v1")
+                v2_store = PaperStore(cfg.data_dir, job.paper_id, version_id=job.version_id)
+                return v2_store.fork_from(v1_store, label=job.label)
+
+            app2 = create_app(data_dir, frontend_dir=DEFAULT_FRONTEND_DIR, pipeline_runner=runner_2)
+            with TestClient(app2) as client2:
+                stale = client2.get("/api/jobs/job-20261125T000000-stale01").json()["job"]
+                self.assertEqual(stale["status"], "failed")
+                self.assertEqual(stale["error_type"], "ServerRestarted")
+
+                r_v2 = client2.post(
+                    "/api/jobs",
+                    json={"arxiv_url": "2401.00002", "new_version": True, "label": "rerun"},
+                )
+                self.assertEqual(r_v2.status_code, 202)
+                j_v2 = r_v2.json()["job"]
+                self.assertEqual(j_v2["version_id"], "v2")
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur = client2.get(f"/api/jobs/{j_v2['job_id']}").json()["job"]
+                    if cur["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+
+                cur = client2.get(f"/api/jobs/{j_v2['job_id']}").json()["job"]
+                self.assertEqual(cur["status"], "completed")
+                self.assertEqual(PaperStore.list_versions(data_dir, "2401.00002"), ["v1", "v2"])
 
 
 if __name__ == "__main__":

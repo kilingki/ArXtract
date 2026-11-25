@@ -15,7 +15,7 @@ def main() -> None:
     host = os.environ.get("ARXTRACT_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
     raw_port = os.environ.get("ARXTRACT_WEB_PORT", "8110").strip()
     port = int(raw_port) if raw_port else 8110
-    app = create_app(data_dir=config.data_dir)
+    app = create_app(data_dir=config.data_dir, config=config)
     uvicorn.run(app, host=host, port=port)
 
 

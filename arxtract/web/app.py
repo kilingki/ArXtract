@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -9,14 +10,24 @@ from urllib.parse import quote
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
+from arxtract.config import AppConfig
 from arxtract.web.services.assets import (
     AssetFetcher,
     AssetNotFoundError,
     AssetService,
     InvalidAssetNameError,
     collect_image_urls,
+)
+from arxtract.web.services.jobs import (
+    DuplicateJobError,
+    InvalidJobRequestError,
+    JobConflictError,
+    JobNotFoundError,
+    JobQueueService,
+    PipelineRunner,
 )
 from arxtract.web.services.library import (
     InvalidIdentifierError,
@@ -44,15 +55,41 @@ _ERROR_MAP: dict[type[Exception], tuple[int, str]] = {
     PaperNotFoundError: (404, "paper_not_found"),
     SourceLocNotFoundError: (404, "source_loc_not_found"),
     AssetNotFoundError: (404, "asset_not_found"),
+    JobNotFoundError: (404, "job_not_found"),
     PaperNotReadyError: (409, "paper_not_ready"),
+    JobConflictError: (409, "job_not_cancellable"),
     PdfRendererUnavailableError: (503, "pdf_renderer_unavailable"),
     PdfRenderError: (500, "pdf_render_error"),
 }
 
 
+class CreateJobRequest(BaseModel):
+    """Request payload for enqueueing a pipeline analysis job."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    arxiv_url: str
+    new_version: bool = False
+    version_id: str | None = None
+    label: str | None = None
+    force: bool = False
+
+
 async def _handle_domain_error(_request: Request, exc: Exception) -> JSONResponse:
     status, code = _ERROR_MAP[type(exc)]
     return JSONResponse({"detail": code}, status_code=status, headers=PRIVATE_HEADERS)
+
+
+async def _handle_invalid_job_error(_request: Request, exc: InvalidJobRequestError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=400, headers=PRIVATE_HEADERS)
+
+
+async def _handle_duplicate_job_error(_request: Request, exc: DuplicateJobError) -> JSONResponse:
+    return JSONResponse(
+        {"detail": "duplicate_active_job", "active_job_id": exc.active_job_id},
+        status_code=409,
+        headers=PRIVATE_HEADERS,
+    )
 
 
 def _safe_title_stem(title: str, paper_id: str) -> str:
@@ -73,25 +110,39 @@ def create_app(
     data_dir: Path = DEFAULT_DATA_DIR,
     *,
     frontend_dir: Path = DEFAULT_FRONTEND_DIR,
+    config: AppConfig | None = None,
     asset_fetcher: AssetFetcher | None = None,
     pdf_renderer: PdfRenderer | None = None,
+    pipeline_runner: PipelineRunner | None = None,
 ) -> FastAPI:
-    """Create configured FastAPI app serving the PWA UI and paper exports."""
+    """Create configured FastAPI app serving the PWA UI, job queue, and paper exports."""
     resolved_data = Path(data_dir)
     resolved_frontend = Path(frontend_dir)
 
     library = PaperLibrary(resolved_data)
     asset_service = AssetService(resolved_data, fetcher=asset_fetcher)
     pdf_service = PdfExportService(resolved_frontend, asset_service, renderer=pdf_renderer)
+    job_service = JobQueueService(resolved_data, config=config, runner=pipeline_runner)
 
-    app = FastAPI(title="ArXtract", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        job_service.start_if_pending()
+        try:
+            yield
+        finally:
+            job_service.shutdown()
+
+    app = FastAPI(title="ArXtract", version="0.1.0", lifespan=lifespan)
     app.state.library = library
     app.state.assets = asset_service
     app.state.pdf = pdf_service
+    app.state.jobs = job_service
     app.state.frontend_dir = resolved_frontend
 
     for exc_type in _ERROR_MAP:
         app.add_exception_handler(exc_type, _handle_domain_error)
+    app.add_exception_handler(InvalidJobRequestError, _handle_invalid_job_error)
+    app.add_exception_handler(DuplicateJobError, _handle_duplicate_job_error)
 
     app.mount("/static", StaticFiles(directory=resolved_frontend), name="static")
 
@@ -109,6 +160,33 @@ def create_app(
             resolved_frontend / "manifest.webmanifest",
             media_type="application/manifest+json",
         )
+
+    @app.get("/api/jobs")
+    async def list_jobs() -> JSONResponse:
+        payload = await run_in_threadpool(job_service.list_jobs)
+        return JSONResponse(payload, headers=PRIVATE_HEADERS)
+
+    @app.post("/api/jobs", status_code=202)
+    async def create_job(req: CreateJobRequest) -> JSONResponse:
+        job = await run_in_threadpool(
+            job_service.submit_job,
+            req.arxiv_url,
+            new_version=req.new_version,
+            version_id=req.version_id,
+            label=req.label,
+            force=req.force,
+        )
+        return JSONResponse({"job": job}, status_code=202, headers=PRIVATE_HEADERS)
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str) -> JSONResponse:
+        job = await run_in_threadpool(job_service.get_job, job_id)
+        return JSONResponse({"job": job}, headers=PRIVATE_HEADERS)
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    async def cancel_job(job_id: str) -> JSONResponse:
+        job = await run_in_threadpool(job_service.cancel_job, job_id)
+        return JSONResponse({"job": job}, headers=PRIVATE_HEADERS)
 
     @app.get("/api/papers")
     async def list_papers() -> JSONResponse:

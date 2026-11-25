@@ -20,6 +20,55 @@
         <button id="refresh" type="button">새로고침</button>
       </header>
 
+      <section class="analyze-section" aria-labelledby="analyze-heading">
+        <h2 id="analyze-heading" class="section-title">새 논문 분석</h2>
+        <form id="analyze-form" class="analyze-form">
+          <div class="analyze-row">
+            <label for="arxiv-url-input" class="sr-only">arXiv URL 또는 ID</label>
+            <input
+              id="arxiv-url-input"
+              type="text"
+              placeholder="arXiv URL 또는 ID (예: 1706.03762)"
+              autocomplete="off"
+              required
+            >
+            <button id="analyze-submit" type="submit" class="primary">분석 요청</button>
+          </div>
+          <details class="analyze-options">
+            <summary>고급 옵션</summary>
+            <div class="analyze-options-body">
+              <label class="checkbox-row">
+                <input id="analyze-new-version" type="checkbox">
+                <span>새 버전으로 분석</span>
+              </label>
+              <label class="text-option-row">
+                <span>버전 라벨</span>
+                <input
+                  id="analyze-label"
+                  type="text"
+                  placeholder="버전 라벨 (예: P1-A)"
+                  maxlength="60"
+                  autocomplete="off"
+                >
+              </label>
+              <label class="checkbox-row">
+                <input id="analyze-force" type="checkbox">
+                <span>기존 캐시 무시하고 처음부터 재실행</span>
+              </label>
+            </div>
+          </details>
+        </form>
+        <p id="analyze-feedback" class="status-line" role="status"></p>
+      </section>
+
+      <section id="jobs-section" class="jobs-section" aria-labelledby="jobs-heading" hidden>
+        <div class="jobs-header">
+          <h2 id="jobs-heading" class="section-title">분석 작업 큐</h2>
+          <span id="jobs-active-count" class="version-pill" hidden></span>
+        </div>
+        <ul id="jobs-list" class="jobs-list"></ul>
+      </section>
+
       <section class="filter-section" aria-label="논문 검색">
         <label for="paper-filter" class="sr-only">논문 제목 또는 arXiv ID 검색</label>
         <input
