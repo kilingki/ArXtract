@@ -2,7 +2,18 @@
   const articleEl = document.getElementById("paper-article");
   const bodyEl = document.body;
   const paperId = bodyEl.dataset.paperId || "";
+  const versionId = bodyEl.dataset.versionId || "";
   const mode = bodyEl.dataset.mode || "interactive";
+
+  const versionSwitcher = document.getElementById("version-switcher");
+  if (versionSwitcher && paperId) {
+    versionSwitcher.addEventListener("change", () => {
+      const nextVer = versionSwitcher.value;
+      if (nextVer) {
+        window.location.href = `/papers/${encodeURIComponent(paperId)}?version=${encodeURIComponent(nextVer)}`;
+      }
+    });
+  }
 
   function renderMath(target) {
     if (!target || typeof window.renderMathInElement !== "function") {
@@ -278,7 +289,8 @@
     }
 
     try {
-      const url = `/api/papers/${encodeURIComponent(paperId)}/source/${encodeURIComponent(locId)}`;
+      const vq = versionId ? `?version=${encodeURIComponent(versionId)}` : "";
+      const url = `/api/papers/${encodeURIComponent(paperId)}/source/${encodeURIComponent(locId)}${vq}`;
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);

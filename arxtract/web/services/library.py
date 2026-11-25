@@ -45,16 +45,26 @@ def validate_paper_id(paper_id: str) -> str:
     return cleaned
 
 
+def validate_version_id(version_id: str) -> str:
+    """Validate that version_id is a safe single path segment."""
+    cleaned = version_id.strip()
+    if not cleaned or not _SAFE_ID_RE.match(cleaned) or cleaned in {".", ".."}:
+        raise InvalidIdentifierError(f"Invalid version_id: {version_id!r}")
+    return cleaned
+
+
 @dataclass(frozen=True)
 class PaperBundle:
     """Loaded paper artifacts needed for web reading and export."""
 
     store: PaperStore
+    version_id: str
     manifest: PaperManifest
     paper: StructuredPaper
     plan: ContentPlan | None
     review: ReviewReport | None
     final_markdown: str
+    versions: tuple[dict[str, Any], ...] = ()
 
 
 def _section_path_str(paper: StructuredPaper, section_id: str) -> str:
@@ -178,6 +188,101 @@ class PaperLibrary:
         except (OSError, json.JSONDecodeError, ValidationError):
             return None
 
+    def _discover_version_stores(self, paper_id: str) -> list[PaperStore]:
+        versions = PaperStore.list_versions(self.data_dir, paper_id)
+        if versions:
+            return [PaperStore(self.data_dir, paper_id, version_id=ver) for ver in versions]
+        paper_root = self.papers_dir / paper_id
+        if (
+            (paper_root / "manifest.json").is_file()
+            or (paper_root / "source" / "structured_paper.json").is_file()
+            or (paper_root / "content" / "final.md").is_file()
+        ):
+            return [PaperStore.from_legacy_dir(self.data_dir, paper_id)]
+        return []
+
+    def _summarize_version_store(
+        self,
+        store: PaperStore,
+    ) -> tuple[
+        PaperManifest | None,
+        StructuredPaper | None,
+        ContentPlan | None,
+        ReviewReport | None,
+        dict[str, Any],
+    ] | None:
+        manifest = self._try_load_optional(store.load_manifest) if store.manifest_path.is_file() else None
+        paper = (
+            self._try_load_optional(store.load_structured_paper)
+            if store.structured_paper_path.is_file()
+            else None
+        )
+        plan = self._try_load_optional(store.load_plan) if store.plan_path.is_file() else None
+        review = (
+            self._try_load_optional(store.load_review_report)
+            if store.review_report_path.is_file()
+            else None
+        )
+        final_exists = store.final_markdown_path.is_file() and store.final_markdown_path.stat().st_size > 0
+        readable = bool(paper is not None and final_exists)
+
+        if not store.manifest_path.is_file() and paper is None and not final_exists:
+            return None
+
+        stages = (
+            {stage: manifest.stages[stage].status for stage in STAGE_ORDER if stage in manifest.stages}
+            if manifest is not None
+            else {}
+        )
+        summary = {
+            "version_id": store.version_id,
+            "label": manifest.label if manifest is not None else None,
+            "forked_from": manifest.forked_from if manifest is not None else None,
+            "unit_count": len(plan.units) if plan is not None else 0,
+            "review_status": review.status if review is not None else None,
+            "remaining_error_count": review.remaining_error_count if review is not None else None,
+            "readable": readable,
+            "has_cached_pdf": store.export_pdf_path.is_file(),
+            "created_at": manifest.created_at if manifest is not None else "",
+            "updated_at": manifest.updated_at if manifest is not None else "",
+            "stages": stages,
+            "corrupted": bool(store.manifest_path.is_file() and manifest is None),
+        }
+        return manifest, paper, plan, review, summary
+
+    def _resolve_store(
+        self,
+        paper_id: str,
+        version_id: str | None = None,
+    ) -> tuple[PaperStore, list[dict[str, Any]]]:
+        pid = validate_paper_id(paper_id)
+        requested_ver = validate_version_id(version_id) if version_id is not None else None
+        stores = self._discover_version_stores(pid)
+        if not stores:
+            raise PaperNotFoundError(f"Paper not found: {paper_id}")
+
+        records: list[tuple[PaperStore, dict[str, Any]]] = []
+        for st in stores:
+            summarized = self._summarize_version_store(st)
+            if summarized is not None:
+                records.append((st, summarized[4]))
+
+        if not records:
+            raise PaperNotFoundError(f"Paper not found: {paper_id}")
+
+        records.sort(key=lambda pair: (pair[1]["updated_at"], pair[0].version_id), reverse=True)
+        version_summaries = [summary for _, summary in records]
+
+        if requested_ver is not None:
+            for st, _ in records:
+                if st.version_id == requested_ver:
+                    return st, version_summaries
+            raise PaperNotFoundError(f"Version {requested_ver!r} not found for paper {paper_id}")
+
+        readable_records = [pair for pair in records if pair[1]["readable"]]
+        selected_store = readable_records[0][0] if readable_records else records[0][0]
+        return selected_store, version_summaries
+
     def list_papers(self) -> list[dict[str, Any]]:
         """List all valid paper folders under data_dir/papers sorted by updated_at desc."""
         if not self.papers_dir.is_dir():
@@ -191,57 +296,73 @@ class PaperLibrary:
             if not _SAFE_ID_RE.match(name) or name in {".", ".."}:
                 continue
 
-            store = PaperStore(self.data_dir, name)
-            manifest = self._try_load_optional(store.load_manifest) if store.manifest_path.is_file() else None
-            paper = (
-                self._try_load_optional(store.load_structured_paper)
-                if store.structured_paper_path.is_file()
-                else None
-            )
-            plan = self._try_load_optional(store.load_plan) if store.plan_path.is_file() else None
-            review = (
-                self._try_load_optional(store.load_review_report)
-                if store.review_report_path.is_file()
-                else None
-            )
-
-            final_exists = store.final_markdown_path.is_file() and store.final_markdown_path.stat().st_size > 0
-            readable = bool(paper is not None and final_exists)
-
-            if not store.manifest_path.is_file() and paper is None and not final_exists:
+            stores = self._discover_version_stores(name)
+            if not stores:
                 continue
 
-            stages = (
-                {stage: manifest.stages[stage].status for stage in STAGE_ORDER if stage in manifest.stages}
-                if manifest is not None
-                else {}
+            version_entries: list[
+                tuple[
+                    PaperStore,
+                    PaperManifest | None,
+                    StructuredPaper | None,
+                    dict[str, Any],
+                ]
+            ] = []
+            for st in stores:
+                summarized = self._summarize_version_store(st)
+                if summarized is None:
+                    continue
+                manifest, paper, _plan, _review, summary = summarized
+                version_entries.append((st, manifest, paper, summary))
+
+            if not version_entries:
+                continue
+
+            version_entries.sort(
+                key=lambda row: (row[3]["updated_at"], row[0].version_id),
+                reverse=True,
             )
+            readable_entries = [row for row in version_entries if row[3]["readable"]]
+            default_store, default_manifest, default_paper, default_summary = (
+                readable_entries[0] if readable_entries else version_entries[0]
+            )
+            paper_meta = default_paper or next((row[2] for row in version_entries if row[2] is not None), None)
+            manifest_meta = default_manifest or next((row[1] for row in version_entries if row[1] is not None), None)
+
             items.append(
                 {
                     "paper_id": name,
-                    "arxiv_id": paper.arxiv_id if paper is not None else name.replace("_", "/"),
-                    "arxiv_url": manifest.arxiv_url if manifest is not None else (paper.html_url if paper else ""),
-                    "title": paper.title if paper is not None else name,
-                    "authors": paper.authors if paper is not None else [],
-                    "unit_count": len(plan.units) if plan is not None else 0,
-                    "review_status": review.status if review is not None else None,
-                    "remaining_error_count": review.remaining_error_count if review is not None else None,
-                    "readable": readable,
-                    "has_cached_pdf": store.export_pdf_path.is_file(),
-                    "created_at": manifest.created_at if manifest is not None else "",
-                    "updated_at": manifest.updated_at if manifest is not None else "",
-                    "stages": stages,
-                    "corrupted": bool(store.manifest_path.is_file() and manifest is None),
+                    "version_id": default_store.version_id,
+                    "version_label": default_summary["label"],
+                    "version_count": len(version_entries),
+                    "versions": [row[3] for row in version_entries],
+                    "arxiv_id": paper_meta.arxiv_id if paper_meta is not None else name.replace("_", "/"),
+                    "arxiv_url": (
+                        manifest_meta.arxiv_url
+                        if manifest_meta is not None
+                        else (paper_meta.html_url if paper_meta else "")
+                    ),
+                    "title": paper_meta.title if paper_meta is not None else name,
+                    "authors": paper_meta.authors if paper_meta is not None else [],
+                    "unit_count": default_summary["unit_count"],
+                    "review_status": default_summary["review_status"],
+                    "remaining_error_count": default_summary["remaining_error_count"],
+                    "readable": default_summary["readable"],
+                    "has_cached_pdf": default_summary["has_cached_pdf"],
+                    "created_at": default_summary["created_at"],
+                    "updated_at": default_summary["updated_at"],
+                    "stages": default_summary["stages"],
+                    "corrupted": default_summary["corrupted"],
                 }
             )
 
         items.sort(key=lambda item: (item["updated_at"], item["paper_id"]), reverse=True)
         return items
 
-    def load_bundle(self, paper_id: str) -> PaperBundle:
-        """Load complete artifacts required to render or export a paper."""
-        store = self._store_for(paper_id)
-        if not store.paper_dir.is_dir() or not store.manifest_path.is_file():
+    def load_bundle(self, paper_id: str, version_id: str | None = None) -> PaperBundle:
+        """Load complete artifacts required to render or export a paper version."""
+        store, version_summaries = self._resolve_store(paper_id, version_id)
+        if not store.version_dir.is_dir() or not store.manifest_path.is_file():
             raise PaperNotFoundError(f"Paper not found: {paper_id}")
 
         try:
@@ -269,17 +390,19 @@ class PaperLibrary:
         )
         return PaperBundle(
             store=store,
+            version_id=store.version_id,
             manifest=manifest,
             paper=paper,
             plan=plan,
             review=review,
             final_markdown=final_markdown,
+            versions=tuple(version_summaries),
         )
 
-    def get_paper_detail(self, paper_id: str) -> dict[str, Any]:
+    def get_paper_detail(self, paper_id: str, version_id: str | None = None) -> dict[str, Any]:
         """Return paper metadata, stage status, plan TOC/glossary, and review summary."""
-        store = self._store_for(paper_id)
-        if not store.paper_dir.is_dir() or not store.manifest_path.is_file():
+        store, version_summaries = self._resolve_store(paper_id, version_id)
+        if not store.version_dir.is_dir() or not store.manifest_path.is_file():
             raise PaperNotFoundError(f"Paper not found: {paper_id}")
 
         manifest = store.load_manifest()
@@ -299,6 +422,10 @@ class PaperLibrary:
 
         return {
             "paper_id": store.paper_id,
+            "version_id": store.version_id,
+            "version_label": manifest.label,
+            "forked_from": manifest.forked_from,
+            "versions": version_summaries,
             "arxiv_id": paper.arxiv_id if paper is not None else store.paper_id.replace("_", "/"),
             "arxiv_url": manifest.arxiv_url,
             "html_url": paper.html_url if paper is not None else manifest.arxiv_url,
@@ -348,10 +475,15 @@ class PaperLibrary:
             ),
         }
 
-    def get_source_loc(self, paper_id: str, loc_id: str) -> dict[str, Any]:
-        """Load StructuredPaper for paper_id and resolve loc_id."""
-        store = self._store_for(paper_id)
-        if not store.paper_dir.is_dir() or not store.manifest_path.is_file():
+    def get_source_loc(
+        self,
+        paper_id: str,
+        loc_id: str,
+        version_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Load StructuredPaper for paper_id (and optional version_id) and resolve loc_id."""
+        store, _ = self._resolve_store(paper_id, version_id)
+        if not store.version_dir.is_dir() or not store.manifest_path.is_file():
             raise PaperNotFoundError(f"Paper not found: {paper_id}")
         if not store.structured_paper_path.is_file():
             raise PaperNotReadyError(f"StructuredPaper missing for {paper_id}")

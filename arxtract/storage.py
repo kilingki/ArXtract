@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +24,9 @@ from arxtract.schemas import (
 )
 
 STAGE_ORDER: tuple[str, ...] = ("parse", "extract", "integrate", "plan", "write", "review")
+DEFAULT_VERSION_ID = "v1"
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_VERSION_NUM_RE = re.compile(r"^v(\d+)$")
 
 
 def utc_now_iso() -> str:
@@ -73,21 +76,35 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 
 
 class PaperStore:
-    """File-based artifact repository for a single paper."""
+    """File-based artifact repository for a single paper version with shared figure assets."""
 
-    def __init__(self, data_dir: Path, paper_id: str) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        paper_id: str,
+        version_id: str = DEFAULT_VERSION_ID,
+        *,
+        _legacy_flat: bool = False,
+    ) -> None:
         _validate_safe_segment(paper_id, "paper_id")
+        _validate_safe_segment(version_id, "version_id")
         self.data_dir = Path(data_dir)
         self.paper_id = paper_id
-        self.paper_dir = self.data_dir / "papers" / paper_id
-        self.source_dir = self.paper_dir / "source"
-        self.knowledge_dir = self.paper_dir / "knowledge"
-        self.content_dir = self.paper_dir / "content"
+        self.version_id = version_id
+        self.paper_root_dir = self.data_dir / "papers" / paper_id
+        self.version_dir = (
+            self.paper_root_dir if _legacy_flat else (self.paper_root_dir / "versions" / version_id)
+        )
+        self.paper_dir = self.version_dir
+        self.source_dir = self.version_dir / "source"
+        self.knowledge_dir = self.version_dir / "knowledge"
+        self.knowledge_cache_dir = self.knowledge_dir / ".cache"
+        self.content_dir = self.version_dir / "content"
         self.drafts_dir = self.content_dir / "drafts"
-        self.review_dir = self.paper_dir / "review"
-        self.assets_dir = self.paper_dir / "assets"
+        self.review_dir = self.version_dir / "review"
+        self.assets_dir = self.paper_root_dir / "assets"
 
-        self.manifest_path = self.paper_dir / "manifest.json"
+        self.manifest_path = self.version_dir / "manifest.json"
         self.raw_html_path = self.source_dir / "raw.html"
         self.structured_paper_path = self.source_dir / "structured_paper.json"
         self.extracted_path = self.knowledge_dir / "extracted.json"
@@ -97,6 +114,107 @@ class PaperStore:
         self.export_pdf_path = self.content_dir / "export.pdf"
         self.export_pdf_hash_path = self.content_dir / "export.pdf.sha256"
         self.review_report_path = self.review_dir / "report.json"
+
+    @classmethod
+    def from_legacy_dir(cls, data_dir: Path, paper_id: str) -> PaperStore:
+        """Construct a read-only/legacy store pointing at a flat `papers/<paper_id>/` directory."""
+        return cls(data_dir, paper_id, version_id=DEFAULT_VERSION_ID, _legacy_flat=True)
+
+    @classmethod
+    def list_versions(cls, data_dir: Path, paper_id: str) -> list[str]:
+        """List sorted valid version IDs under `papers/<paper_id>/versions/`."""
+        _validate_safe_segment(paper_id, "paper_id")
+        versions_dir = Path(data_dir) / "papers" / paper_id / "versions"
+        if not versions_dir.is_dir():
+            return []
+        versions = [
+            entry.name
+            for entry in versions_dir.iterdir()
+            if entry.is_dir() and _SAFE_ID_RE.match(entry.name) and entry.name not in {".", ".."}
+        ]
+        versions.sort()
+        return versions
+
+    @classmethod
+    def next_version_id(cls, data_dir: Path, paper_id: str) -> str:
+        """Compute the next sequential `v<N>` version identifier for a paper."""
+        existing = cls.list_versions(data_dir, paper_id)
+        max_num = 0
+        for ver in existing:
+            match = _VERSION_NUM_RE.match(ver)
+            if match:
+                max_num = max(max_num, int(match.group(1)))
+        return f"v{max_num + 1}" if max_num > 0 or existing else DEFAULT_VERSION_ID
+
+    @classmethod
+    def has_legacy_flat_layout(cls, data_dir: Path, paper_id: str) -> bool:
+        """Return True when a paper still uses the legacy flat layout without `versions/`."""
+        _validate_safe_segment(paper_id, "paper_id")
+        root = Path(data_dir) / "papers" / paper_id
+        return (root / "manifest.json").is_file() and not (root / "versions").exists()
+
+    @classmethod
+    def migrate_legacy_paper(
+        cls,
+        data_dir: Path,
+        paper_id: str,
+        *,
+        version_id: str = DEFAULT_VERSION_ID,
+    ) -> PaperStore:
+        """Migrate a flat `papers/<paper_id>/` directory into `versions/<version_id>/`, keeping `assets/` shared."""
+        target = cls(data_dir, paper_id, version_id=version_id)
+        if not cls.has_legacy_flat_layout(data_dir, paper_id):
+            return target
+        target.version_dir.mkdir(parents=True, exist_ok=True)
+        for item_name in ("manifest.json", "source", "knowledge", "content", "review"):
+            src = target.paper_root_dir / item_name
+            dst = target.version_dir / item_name
+            if src.exists() and not dst.exists():
+                shutil.move(str(src), str(dst))
+        if target.manifest_path.is_file():
+            raw = json.loads(target.manifest_path.read_text(encoding="utf-8"))
+            manifest = PaperManifest.model_validate(raw)
+            if manifest.version_id != version_id:
+                manifest.version_id = version_id
+                _atomic_write_json(target.manifest_path, manifest.model_dump(mode="json"))
+        return target
+
+    def fork_from(self, source: PaperStore, *, label: str | None = None) -> PaperManifest:
+        """Create this version as an independent copy of an existing version store."""
+        if not source.manifest_path.is_file():
+            raise FileNotFoundError(
+                f"Source version '{source.version_id}' not found for paper {source.paper_id}"
+            )
+        if self.manifest_path.exists():
+            raise FileExistsError(
+                f"Target version '{self.version_id}' already exists for paper {self.paper_id}"
+            )
+
+        self.ensure_dirs()
+        for folder_name in ("source", "knowledge", "review"):
+            src_dir = source.version_dir / folder_name
+            dst_dir = self.version_dir / folder_name
+            if src_dir.is_dir():
+                shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+
+        if source.content_dir.is_dir():
+            shutil.copytree(
+                source.content_dir,
+                self.content_dir,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("export.pdf", "export.pdf.sha256"),
+            )
+
+        manifest = source.load_manifest().model_copy(
+            update={
+                "version_id": self.version_id,
+                "forked_from": source.version_id,
+                "label": label,
+                "created_at": utc_now_iso(),
+            }
+        )
+        self.save_manifest(manifest)
+        return manifest
 
     def ensure_dirs(self) -> None:
         for directory in (
@@ -108,21 +226,26 @@ class PaperStore:
             directory.mkdir(parents=True, exist_ok=True)
 
     def rel_path(self, path: Path) -> str:
-        return path.relative_to(self.paper_dir).as_posix()
+        return path.relative_to(self.version_dir).as_posix()
 
-    def load_or_init_manifest(self, arxiv_url: str) -> PaperManifest:
+    def load_or_init_manifest(self, arxiv_url: str, *, label: str | None = None) -> PaperManifest:
         self.ensure_dirs()
         if self.manifest_path.is_file():
             raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
             manifest = PaperManifest.model_validate(raw)
             if arxiv_url and manifest.arxiv_url != arxiv_url:
                 manifest.arxiv_url = arxiv_url
+            manifest.version_id = self.version_id
+            if label is not None:
+                manifest.label = label
             for stage in STAGE_ORDER:
                 manifest.stages.setdefault(stage, StageRunRecord(stage=stage))
             return manifest
         now = utc_now_iso()
         manifest = PaperManifest(
             paper_id=self.paper_id,
+            version_id=self.version_id,
+            label=label,
             arxiv_url=arxiv_url,
             created_at=now,
             updated_at=now,
@@ -162,8 +285,10 @@ class PaperStore:
             self.structured_paper_path.unlink(missing_ok=True)
         elif stage_name == "extract":
             self.extracted_path.unlink(missing_ok=True)
+            self.clear_stage_cache("extract")
         elif stage_name == "integrate":
             self.unified_path.unlink(missing_ok=True)
+            self.clear_stage_cache("integrate")
         elif stage_name == "plan":
             self.plan_path.unlink(missing_ok=True)
         elif stage_name == "write":
@@ -300,3 +425,34 @@ class PaperStore:
     def load_review_report(self) -> ReviewReport:
         raw = json.loads(self.review_report_path.read_text(encoding="utf-8"))
         return ReviewReport.model_validate(raw)
+
+    # ---- Intermediate per-chunk / per-batch stage cache ----
+
+    def stage_cache_dir(self, stage_name: str) -> Path:
+        _validate_safe_segment(stage_name, "stage_name")
+        return self.knowledge_cache_dir / stage_name
+
+    def stage_cache_path(self, stage_name: str, cache_key: str) -> Path:
+        _validate_safe_segment(cache_key, "cache_key")
+        return self.stage_cache_dir(stage_name) / f"{cache_key}.json"
+
+    def load_stage_cache(self, stage_name: str, cache_key: str) -> dict[str, Any] | None:
+        path = self.stage_cache_path(stage_name, cache_key)
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    def save_stage_cache(self, stage_name: str, cache_key: str, payload: dict[str, Any]) -> Path:
+        path = self.stage_cache_path(stage_name, cache_key)
+        _atomic_write_json(path, payload)
+        return path
+
+    def clear_stage_cache(self, stage_name: str) -> None:
+        cache_dir = self.stage_cache_dir(stage_name)
+        if cache_dir.is_dir():
+            for cache_file in cache_dir.glob("*.json"):
+                cache_file.unlink(missing_ok=True)

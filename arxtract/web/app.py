@@ -116,13 +116,13 @@ def create_app(
         return JSONResponse({"papers": papers}, headers=PRIVATE_HEADERS)
 
     @app.get("/api/papers/{paper_id}")
-    async def get_paper(paper_id: str) -> JSONResponse:
-        detail = await run_in_threadpool(library.get_paper_detail, paper_id)
+    async def get_paper(paper_id: str, version: str | None = None) -> JSONResponse:
+        detail = await run_in_threadpool(library.get_paper_detail, paper_id, version)
         return JSONResponse(detail, headers=PRIVATE_HEADERS)
 
     @app.get("/api/papers/{paper_id}/source/{loc_id:path}")
-    async def get_source_loc(paper_id: str, loc_id: str) -> JSONResponse:
-        payload = await run_in_threadpool(library.get_source_loc, paper_id, loc_id)
+    async def get_source_loc(paper_id: str, loc_id: str, version: str | None = None) -> JSONResponse:
+        payload = await run_in_threadpool(library.get_source_loc, paper_id, loc_id, version)
         return JSONResponse(payload, headers=PRIVATE_HEADERS)
 
     @app.get("/api/papers/{paper_id}/assets/{filename}", response_class=FileResponse)
@@ -131,8 +131,8 @@ def create_app(
         return FileResponse(path, media_type=media_type, headers=PRIVATE_HEADERS)
 
     @app.get("/papers/{paper_id}", response_class=HTMLResponse)
-    async def read_paper(paper_id: str) -> HTMLResponse:
-        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+    async def read_paper(paper_id: str, version: str | None = None) -> HTMLResponse:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id, version)
         urls = collect_image_urls(bundle.paper, bundle.final_markdown)
         asset_map = await run_in_threadpool(asset_service.ensure_assets, bundle.paper.paper_id, urls)
         html_doc = await run_in_threadpool(
@@ -144,8 +144,8 @@ def create_app(
         return HTMLResponse(html_doc, headers=PRIVATE_HEADERS)
 
     @app.get("/api/papers/{paper_id}/export/html")
-    async def export_html(paper_id: str) -> Response:
-        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+    async def export_html(paper_id: str, version: str | None = None) -> Response:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id, version)
         urls = collect_image_urls(bundle.paper, bundle.final_markdown)
         asset_map = await run_in_threadpool(asset_service.ensure_assets, bundle.paper.paper_id, urls)
         offline_doc = await run_in_threadpool(
@@ -156,39 +156,42 @@ def create_app(
             frontend_dir=resolved_frontend,
         )
         safe_title = _safe_title_stem(bundle.paper.title, bundle.paper.paper_id)
+        ver_suffix = f"-{bundle.version_id}" if len(bundle.versions) > 1 else ""
         return Response(
             offline_doc,
             media_type="text/html; charset=utf-8",
             headers=_download_headers(
-                f"arxtract-{bundle.paper.paper_id}.html",
-                f"{bundle.paper.paper_id} - {safe_title}.html",
+                f"arxtract-{bundle.paper.paper_id}{ver_suffix}.html",
+                f"{bundle.paper.paper_id}{ver_suffix} - {safe_title}.html",
             ),
         )
 
     @app.get("/api/papers/{paper_id}/export/pdf")
-    async def export_pdf(paper_id: str) -> Response:
-        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+    async def export_pdf(paper_id: str, version: str | None = None) -> Response:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id, version)
         pdf_bytes = await pdf_service.get_or_create_pdf(bundle)
         safe_title = _safe_title_stem(bundle.paper.title, bundle.paper.paper_id)
+        ver_suffix = f"-{bundle.version_id}" if len(bundle.versions) > 1 else ""
         return Response(
             pdf_bytes,
             media_type="application/pdf",
             headers=_download_headers(
-                f"arxtract-{bundle.paper.paper_id}.pdf",
-                f"{bundle.paper.paper_id} - {safe_title}.pdf",
+                f"arxtract-{bundle.paper.paper_id}{ver_suffix}.pdf",
+                f"{bundle.paper.paper_id}{ver_suffix} - {safe_title}.pdf",
             ),
         )
 
     @app.get("/api/papers/{paper_id}/export/md")
-    async def export_markdown(paper_id: str) -> Response:
-        bundle = await run_in_threadpool(library.load_bundle, paper_id)
+    async def export_markdown(paper_id: str, version: str | None = None) -> Response:
+        bundle = await run_in_threadpool(library.load_bundle, paper_id, version)
         safe_title = _safe_title_stem(bundle.paper.title, bundle.paper.paper_id)
+        ver_suffix = f"-{bundle.version_id}" if len(bundle.versions) > 1 else ""
         return Response(
             bundle.final_markdown,
             media_type="text/markdown; charset=utf-8",
             headers=_download_headers(
-                f"arxtract-{bundle.paper.paper_id}.md",
-                f"{bundle.paper.paper_id} - {safe_title}.md",
+                f"arxtract-{bundle.paper.paper_id}{ver_suffix}.md",
+                f"{bundle.paper.paper_id}{ver_suffix} - {safe_title}.md",
             ),
         )
 

@@ -138,6 +138,67 @@ class TestStorage(unittest.TestCase):
             self.assertEqual(manifest.stages["plan"].status, "invalidated")
             self.assertEqual(compute_hash({"a": 1, "b": 2}), compute_hash({"b": 2, "a": 1}))
 
+    def test_stage_cache_and_downstream_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PaperStore(Path(tmp), "2401.00001")
+            manifest = store.load_or_init_manifest("https://arxiv.org/html/2401.00001")
+
+            ext_key = compute_hash("extract", "chunk-1")
+            int_key = compute_hash("integrate", "batch-1")
+            ext_path = store.save_stage_cache("extract", ext_key, {"units": [{"topic": "T"}]})
+            int_path = store.save_stage_cache("integrate", int_key, {"units": [{"topic": "T"}]})
+
+            self.assertEqual(
+                ext_path,
+                store.knowledge_dir / ".cache" / "extract" / f"{ext_key}.json",
+            )
+            self.assertEqual(store.load_stage_cache("extract", ext_key), {"units": [{"topic": "T"}]})
+            self.assertIsNotNone(store.load_stage_cache("integrate", int_key))
+
+            store.invalidate_downstream(manifest, "extract", "re-extract")
+            self.assertTrue(ext_path.is_file())
+            self.assertFalse(int_path.exists())
+            self.assertIsNone(store.load_stage_cache("integrate", int_key))
+
+            store.clear_stage_cache("extract")
+            self.assertFalse(ext_path.exists())
+
+    def test_multi_version_layout_fork_and_legacy_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            # Simulate a legacy flat directory with shared assets.
+            legacy_root = data_dir / "papers" / "2401.00001"
+            legacy = PaperStore.from_legacy_dir(data_dir, "2401.00001")
+            manifest = legacy.load_or_init_manifest("https://arxiv.org/html/2401.00001")
+            manifest.updated_at = "2026-11-20T00:00:00+00:00"
+            legacy.save_raw_html("<html></html>")
+            legacy.save_final_markdown("# Legacy v1")
+            legacy.save_asset_bytes("fig.png", b"png")
+            # Write manifest without bumping updated_at via standard save, or check migration preserves it.
+            legacy.manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+            self.assertTrue(PaperStore.has_legacy_flat_layout(data_dir, "2401.00001"))
+            v1 = PaperStore.migrate_legacy_paper(data_dir, "2401.00001")
+            self.assertFalse(PaperStore.has_legacy_flat_layout(data_dir, "2401.00001"))
+            self.assertEqual(PaperStore.list_versions(data_dir, "2401.00001"), ["v1"])
+            self.assertEqual(PaperStore.next_version_id(data_dir, "2401.00001"), "v2")
+            self.assertTrue((legacy_root / "assets" / "fig.png").is_file())
+            self.assertTrue(v1.final_markdown_path.is_file())
+            self.assertEqual(v1.load_manifest().updated_at, "2026-11-20T00:00:00+00:00")
+
+            # Fork v2 from v1 (excluding cached PDFs) while sharing assets/.
+            v1.save_export_pdf(b"%PDF-1.4", "hash-v1")
+            v2 = PaperStore(data_dir, "2401.00001", version_id="v2")
+            v2_manifest = v2.fork_from(v1, label="P0 test")
+            self.assertEqual(v2_manifest.version_id, "v2")
+            self.assertEqual(v2_manifest.forked_from, "v1")
+            self.assertEqual(v2_manifest.label, "P0 test")
+            self.assertEqual(v2.load_final_markdown(), "# Legacy v1")
+            self.assertFalse(v2.export_pdf_path.exists())
+            self.assertEqual(v2.asset_path("fig.png"), v1.asset_path("fig.png"))
+            self.assertEqual(PaperStore.list_versions(data_dir, "2401.00001"), ["v1", "v2"])
+            self.assertEqual(PaperStore.next_version_id(data_dir, "2401.00001"), "v3")
+
 
 if __name__ == "__main__":
     unittest.main()

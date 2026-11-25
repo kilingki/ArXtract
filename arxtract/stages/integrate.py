@@ -9,8 +9,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from arxtract.config import AppConfig
-from arxtract.llm import LLMClient, LLMValidationError, parse_json_response
+from arxtract.llm import LLMClient, LLMValidationError, complete_with_retry, parse_json_response
 from arxtract.prompts import (
+    INTEGRATE_BATCH_JSON_SCHEMA,
+    INTEGRATE_GLOBAL_JSON_SCHEMA,
     PROMPT_VERSIONS,
     build_integrate_batch_messages,
     build_integrate_global_messages,
@@ -23,6 +25,7 @@ from arxtract.schemas import (
     UnifiedKnowledge,
     UnifiedKnowledgeUnit,
 )
+from arxtract.storage import PaperStore, compute_hash
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _STOPWORDS = {
@@ -244,11 +247,56 @@ def _singleton_to_uku(eku: ExtractedKnowledgeUnit, uku_id: str) -> UnifiedKnowle
     )
 
 
+def _validate_global_response(
+    raw_parsed: dict[str, Any],
+    provisional_id_set: set[str],
+) -> tuple[dict[str, Any], list[list[str]], list[dict[str, Any]]]:
+    raw_dup_groups = raw_parsed.get("duplicate_groups", [])
+    if not isinstance(raw_dup_groups, list):
+        raise LLMValidationError("Stage 2 global response 'duplicate_groups' must be a list")
+
+    valid_dup_groups: list[list[str]] = []
+    for grp in raw_dup_groups:
+        if not isinstance(grp, list) or len(grp) < 2:
+            continue
+        first = grp[0]
+        if first not in provisional_id_set:
+            raise LLMValidationError(f"Stage 2 global duplicate_groups referenced unknown ID: {first!r}")
+        for other in grp[1:]:
+            if other not in provisional_id_set:
+                raise LLMValidationError(f"Stage 2 global duplicate_groups referenced unknown ID: {other!r}")
+        valid_dup_groups.append(grp)
+
+    raw_relations = raw_parsed.get("relations", [])
+    if not isinstance(raw_relations, list):
+        raise LLMValidationError("Stage 2 global response 'relations' must be a list")
+
+    valid_relations: list[dict[str, Any]] = []
+    for rel_item in raw_relations:
+        if not isinstance(rel_item, dict):
+            raise LLMValidationError("Stage 2 relation entry must be a JSON object")
+        raw_from = rel_item.get("from_id")
+        raw_to = rel_item.get("to_id")
+        if raw_from not in provisional_id_set or raw_to not in provisional_id_set:
+            raise LLMValidationError(
+                f"Stage 2 relation references unknown uku_id: {raw_from!r} -> {raw_to!r}"
+            )
+        try:
+            KnowledgeRelation.model_validate(rel_item)
+        except ValidationError as exc:
+            raise LLMValidationError(f"Stage 2 relation validation failed: {exc}") from exc
+        valid_relations.append(rel_item)
+
+    return raw_parsed, valid_dup_groups, valid_relations
+
+
 def run_integrate(
     paper: StructuredPaper,
     extracted: ExtractedKnowledge,
     llm: LLMClient,
     config: AppConfig,
+    *,
+    store: PaperStore | None = None,
 ) -> UnifiedKnowledge:
     """Execute Stage 2 (Global Knowledge Integration) over extracted units."""
     eku_by_id = {u.eku_id: u for u in extracted.units}
@@ -256,6 +304,8 @@ def run_integrate(
     valid_eqs = set(paper.equation_by_id())
     valid_figs = set(paper.figure_by_id())
     valid_tbls = set(paper.table_by_id())
+    use_cache = store is not None and config.enable_stage_cache
+    model_fp = config.model_fingerprint()
 
     batches = build_integration_batches(
         extracted.units,
@@ -274,31 +324,67 @@ def run_integrate(
             continue
 
         batch_label = f"batch-{batch_idx}"
-        messages = build_integrate_batch_messages(
-            paper_title=paper.title,
-            batch_id=batch_label,
-            units_payload=[_eku_to_payload(u) for u in batch],
-            output_language=config.output_language,
+        units_payload = [_eku_to_payload(u) for u in batch]
+        cache_key = compute_hash(
+            "integrate-batch",
+            PROMPT_VERSIONS["integrate"],
+            model_fp,
+            units_payload,
         )
-        response = llm.complete(
-            messages,
-            json_mode=True,
-            stage="integrate",
-            label=batch_label,
-            prompt_version=PROMPT_VERSIONS["integrate"],
-        )
-        parsed = parse_json_response(response.content)
-        batch_ukus, notes, counter = _validate_batch_output(
-            raw_parsed=parsed,
-            batch_ekus=batch,
-            paper_valid_locs=paper_valid_locs,
-            valid_eqs=valid_eqs,
-            valid_figs=valid_figs,
-            valid_tbls=valid_tbls,
-            id_prefix="UKU",
-            start_counter=counter,
-            label=batch_label,
-        )
+
+        def _validate_batch_parsed(
+            parsed_obj: dict[str, Any],
+            *,
+            b=batch,
+            lbl=batch_label,
+            start_c=counter,
+        ) -> tuple[dict[str, Any], list[UnifiedKnowledgeUnit], list[dict[str, Any]], int]:
+            ukus, notes, next_c = _validate_batch_output(
+                raw_parsed=parsed_obj,
+                batch_ekus=b,
+                paper_valid_locs=paper_valid_locs,
+                valid_eqs=valid_eqs,
+                valid_figs=valid_figs,
+                valid_tbls=valid_tbls,
+                id_prefix="UKU",
+                start_counter=start_c,
+                label=lbl,
+            )
+            return parsed_obj, ukus, notes, next_c
+
+        cached_result: tuple[dict[str, Any], list[UnifiedKnowledgeUnit], list[dict[str, Any]], int] | None = None
+        if use_cache and store is not None:
+            cached_raw = store.load_stage_cache("integrate", cache_key)
+            if cached_raw is not None:
+                try:
+                    cached_result = _validate_batch_parsed(cached_raw)
+                except LLMValidationError:
+                    cached_result = None
+
+        if cached_result is None:
+            messages = build_integrate_batch_messages(
+                paper_title=paper.title,
+                batch_id=batch_label,
+                units_payload=units_payload,
+                output_language=config.output_language,
+            )
+            _, cached_result = complete_with_retry(
+                llm,
+                messages,
+                lambda resp, fn=_validate_batch_parsed: fn(parse_json_response(resp.content)),
+                config=config,
+                json_mode=True,
+                json_schema=INTEGRATE_BATCH_JSON_SCHEMA,
+                schema_name="integrate_batch",
+                stage="integrate",
+                label=batch_label,
+                prompt_version=PROMPT_VERSIONS["integrate"],
+                allow_cjk_source=json.dumps(units_payload, ensure_ascii=False),
+            )
+            if use_cache and store is not None:
+                store.save_stage_cache("integrate", cache_key, cached_result[0])
+
+        _, batch_ukus, notes, counter = cached_result
         provisional_units.extend(batch_ukus)
         merge_groups.extend(notes)
 
@@ -316,38 +402,55 @@ def run_integrate(
         }
         for u in provisional_units
     ]
-    global_messages = build_integrate_global_messages(
-        paper_title=paper.title,
-        unit_headers=headers,
-        output_language=config.output_language,
-    )
-    global_response = llm.complete(
-        global_messages,
-        json_mode=True,
-        stage="integrate",
-        label="global-consolidate",
-        prompt_version=PROMPT_VERSIONS["integrate"],
-    )
-    global_parsed = parse_json_response(global_response.content)
-
     provisional_ids = [u.uku_id for u in provisional_units]
     provisional_id_set = set(provisional_ids)
     id_to_idx = {uid: idx for idx, uid in enumerate(provisional_ids)}
 
-    raw_dup_groups = global_parsed.get("duplicate_groups", [])
-    if not isinstance(raw_dup_groups, list):
-        raise LLMValidationError("Stage 2 global response 'duplicate_groups' must be a list")
+    global_cache_key = compute_hash(
+        "integrate-global",
+        PROMPT_VERSIONS["integrate"],
+        model_fp,
+        headers,
+    )
+    global_validated: tuple[dict[str, Any], list[list[str]], list[dict[str, Any]]] | None = None
+    if use_cache and store is not None:
+        cached_global = store.load_stage_cache("integrate", global_cache_key)
+        if cached_global is not None:
+            try:
+                global_validated = _validate_global_response(cached_global, provisional_id_set)
+            except LLMValidationError:
+                global_validated = None
+
+    if global_validated is None:
+        global_messages = build_integrate_global_messages(
+            paper_title=paper.title,
+            unit_headers=headers,
+            output_language=config.output_language,
+        )
+        _, global_validated = complete_with_retry(
+            llm,
+            global_messages,
+            lambda resp: _validate_global_response(
+                parse_json_response(resp.content), provisional_id_set
+            ),
+            config=config,
+            json_mode=True,
+            json_schema=INTEGRATE_GLOBAL_JSON_SCHEMA,
+            schema_name="integrate_global",
+            stage="integrate",
+            label="global-consolidate",
+            prompt_version=PROMPT_VERSIONS["integrate"],
+            allow_cjk_source=json.dumps(headers, ensure_ascii=False),
+        )
+        if use_cache and store is not None:
+            store.save_stage_cache("integrate", global_cache_key, global_validated[0])
+
+    _, raw_dup_groups, raw_relations = global_validated
 
     uf = _UnionFind(len(provisional_units))
     for grp in raw_dup_groups:
-        if not isinstance(grp, list) or len(grp) < 2:
-            continue
         first = grp[0]
-        if first not in provisional_id_set:
-            raise LLMValidationError(f"Stage 2 global duplicate_groups referenced unknown ID: {first!r}")
         for other in grp[1:]:
-            if other not in provisional_id_set:
-                raise LLMValidationError(f"Stage 2 global duplicate_groups referenced unknown ID: {other!r}")
             uf.union(id_to_idx[first], id_to_idx[other])
 
     grouped_indices: dict[int, list[int]] = {}
@@ -373,62 +476,83 @@ def run_integrate(
         member_eku_ids = list(dict.fromkeys(eid for u in member_ukus for eid in u.source_eku_ids))
         member_ekus = [eku_by_id[eid] for eid in member_eku_ids]
         group_label = f"cross-merge-{root_idx}"
-        merge_messages = build_integrate_batch_messages(
-            paper_title=paper.title,
-            batch_id=group_label,
-            units_payload=[_eku_to_payload(u) for u in member_ekus],
-            output_language=config.output_language,
+        member_payload = [_eku_to_payload(u) for u in member_ekus]
+        cross_cache_key = compute_hash(
+            "integrate-cross",
+            PROMPT_VERSIONS["integrate"],
+            model_fp,
+            member_payload,
         )
-        merge_resp = llm.complete(
-            merge_messages,
-            json_mode=True,
-            stage="integrate",
-            label=group_label,
-            prompt_version=PROMPT_VERSIONS["integrate"],
-        )
-        merge_parsed = parse_json_response(merge_resp.content)
-        reintegrated, notes, final_counter = _validate_batch_output(
-            raw_parsed=merge_parsed,
-            batch_ekus=member_ekus,
-            paper_valid_locs=paper_valid_locs,
-            valid_eqs=valid_eqs,
-            valid_figs=valid_figs,
-            valid_tbls=valid_tbls,
-            id_prefix="UKU",
-            start_counter=final_counter,
-            label=group_label,
-        )
+
+        def _validate_cross_parsed(
+            parsed_obj: dict[str, Any],
+            *,
+            ekus=member_ekus,
+            lbl=group_label,
+            start_c=final_counter,
+        ) -> tuple[dict[str, Any], list[UnifiedKnowledgeUnit], list[dict[str, Any]], int]:
+            ukus, notes, next_c = _validate_batch_output(
+                raw_parsed=parsed_obj,
+                batch_ekus=ekus,
+                paper_valid_locs=paper_valid_locs,
+                valid_eqs=valid_eqs,
+                valid_figs=valid_figs,
+                valid_tbls=valid_tbls,
+                id_prefix="UKU",
+                start_counter=start_c,
+                label=lbl,
+            )
+            return parsed_obj, ukus, notes, next_c
+
+        cross_result: tuple[dict[str, Any], list[UnifiedKnowledgeUnit], list[dict[str, Any]], int] | None = None
+        if use_cache and store is not None:
+            cached_cross = store.load_stage_cache("integrate", cross_cache_key)
+            if cached_cross is not None:
+                try:
+                    cross_result = _validate_cross_parsed(cached_cross)
+                except LLMValidationError:
+                    cross_result = None
+
+        if cross_result is None:
+            merge_messages = build_integrate_batch_messages(
+                paper_title=paper.title,
+                batch_id=group_label,
+                units_payload=member_payload,
+                output_language=config.output_language,
+            )
+            _, cross_result = complete_with_retry(
+                llm,
+                merge_messages,
+                lambda resp, fn=_validate_cross_parsed: fn(parse_json_response(resp.content)),
+                config=config,
+                json_mode=True,
+                json_schema=INTEGRATE_BATCH_JSON_SCHEMA,
+                schema_name="integrate_batch",
+                stage="integrate",
+                label=group_label,
+                prompt_version=PROMPT_VERSIONS["integrate"],
+                allow_cjk_source=json.dumps(member_payload, ensure_ascii=False),
+            )
+            if use_cache and store is not None:
+                store.save_stage_cache("integrate", cross_cache_key, cross_result[0])
+
+        _, reintegrated, notes, final_counter = cross_result
         merged_units.extend(reintegrated)
         merge_groups.extend(notes)
         for old_u in member_ukus:
             old_to_new_id[old_u.uku_id] = reintegrated[0].uku_id
 
-    raw_relations = global_parsed.get("relations", [])
-    if not isinstance(raw_relations, list):
-        raise LLMValidationError("Stage 2 global response 'relations' must be a list")
-
     relations: list[KnowledgeRelation] = []
     seen_rel_keys: set[tuple[str, str, str]] = set()
     for rel_item in raw_relations:
-        if not isinstance(rel_item, dict):
-            raise LLMValidationError("Stage 2 relation entry must be a JSON object")
-        raw_from = rel_item.get("from_id")
-        raw_to = rel_item.get("to_id")
-        if raw_from not in provisional_id_set or raw_to not in provisional_id_set:
-            raise LLMValidationError(
-                f"Stage 2 relation references unknown uku_id: {raw_from!r} -> {raw_to!r}"
-            )
-        mapped_from = old_to_new_id[raw_from]
-        mapped_to = old_to_new_id[raw_to]
+        mapped_from = old_to_new_id[rel_item["from_id"]]
+        mapped_to = old_to_new_id[rel_item["to_id"]]
         if mapped_from == mapped_to:
             continue
         candidate_rel = dict(rel_item)
         candidate_rel["from_id"] = mapped_from
         candidate_rel["to_id"] = mapped_to
-        try:
-            rel_obj = KnowledgeRelation.model_validate(candidate_rel)
-        except ValidationError as exc:
-            raise LLMValidationError(f"Stage 2 relation validation failed: {exc}") from exc
+        rel_obj = KnowledgeRelation.model_validate(candidate_rel)
         key = (rel_obj.from_id, rel_obj.to_id, rel_obj.relation)
         if key not in seen_rel_keys:
             seen_rel_keys.add(key)

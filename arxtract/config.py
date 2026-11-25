@@ -43,6 +43,10 @@ class AppConfig:
     llm_temperature: float = 0.1
     llm_enable_thinking: bool = False
     llm_use_json_mode: bool = True
+    llm_use_json_schema: bool = False
+    llm_max_retries: int = 2
+    llm_detect_cjk_leakage: bool = True
+    enable_stage_cache: bool = True
     output_language: str = "ko"
     chunk_max_chars: int = 7500
     integrate_batch_max_units: int = 12
@@ -61,6 +65,10 @@ class AppConfig:
             )
         if not (0.0 <= self.llm_temperature <= 2.0):
             raise ValueError(f"llm_temperature must be in 0.0..2.0, got {self.llm_temperature}")
+        if not (0 <= self.llm_max_retries <= 5):
+            raise ValueError(
+                f"llm_max_retries must be in 0..5, got {self.llm_max_retries}"
+            )
         if self.output_language not in {"ko", "en"}:
             raise ValueError(f"output_language must be 'ko' or 'en', got {self.output_language!r}")
         if self.chunk_max_chars < 500:
@@ -104,6 +112,22 @@ class AppConfig:
         if "ARXTRACT_LLM_USE_JSON_MODE" in src:
             kwargs["llm_use_json_mode"] = _parse_bool(
                 src["ARXTRACT_LLM_USE_JSON_MODE"], "ARXTRACT_LLM_USE_JSON_MODE"
+            )
+        if "ARXTRACT_LLM_USE_JSON_SCHEMA" in src:
+            kwargs["llm_use_json_schema"] = _parse_bool(
+                src["ARXTRACT_LLM_USE_JSON_SCHEMA"], "ARXTRACT_LLM_USE_JSON_SCHEMA"
+            )
+        if "ARXTRACT_LLM_MAX_RETRIES" in src:
+            kwargs["llm_max_retries"] = _parse_int(
+                src["ARXTRACT_LLM_MAX_RETRIES"], "ARXTRACT_LLM_MAX_RETRIES"
+            )
+        if "ARXTRACT_LLM_DETECT_CJK_LEAKAGE" in src:
+            kwargs["llm_detect_cjk_leakage"] = _parse_bool(
+                src["ARXTRACT_LLM_DETECT_CJK_LEAKAGE"], "ARXTRACT_LLM_DETECT_CJK_LEAKAGE"
+            )
+        if "ARXTRACT_ENABLE_STAGE_CACHE" in src:
+            kwargs["enable_stage_cache"] = _parse_bool(
+                src["ARXTRACT_ENABLE_STAGE_CACHE"], "ARXTRACT_ENABLE_STAGE_CACHE"
             )
         if "ARXTRACT_OUTPUT_LANGUAGE" in src:
             kwargs["output_language"] = src["ARXTRACT_OUTPUT_LANGUAGE"].strip()

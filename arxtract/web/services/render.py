@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdown_it import MarkdownIt
@@ -296,21 +297,44 @@ def _render_hero_html(bundle: PaperBundle, *, mode: RenderMode) -> str:
     html_url = html.escape(bundle.paper.html_url)
     authors = html.escape(", ".join(bundle.paper.authors) if bundle.paper.authors else "Unknown")
     badge_text, badge_cls = _review_badge_info(bundle)
+    vid = html.escape(bundle.version_id)
+    ver_label = bundle.manifest.label
+    ver_pill_text = f"{vid} · {html.escape(ver_label)}" if ver_label else vid
+
+    version_switcher = ""
+    if mode == "interactive" and len(bundle.versions) > 1:
+        options: list[str] = []
+        for ver in bundle.versions:
+            v_id = str(ver["version_id"])
+            v_lbl = f" · {ver['label']}" if ver.get("label") else ""
+            selected = " selected" if v_id == bundle.version_id else ""
+            disabled = " disabled" if not ver.get("readable") else ""
+            options.append(
+                f'<option value="{html.escape(v_id)}"{selected}{disabled}>'
+                f"{html.escape(v_id)}{html.escape(v_lbl)}</option>"
+            )
+        version_switcher = (
+            f'<label class="version-switch-wrap">'
+            f'<span class="sr-only">버전 선택</span>'
+            f'<select id="version-switcher" class="version-select" aria-label="버전 선택">'
+            f"{''.join(options)}</select></label>"
+        )
 
     links = ""
     if mode == "interactive":
-        pid = html.escape(bundle.paper.paper_id)
+        pid = quote(bundle.paper.paper_id, safe="")
+        v_q = f"?version={quote(bundle.version_id, safe='')}"
         links = (
             f'<div class="hero-actions">'
-            f'<a class="action-btn primary" href="/api/papers/{pid}/export/pdf" download>PDF 다운로드</a>'
-            f'<a class="action-btn" href="/api/papers/{pid}/export/html" download>오프라인 HTML</a>'
-            f'<a class="action-btn" href="/api/papers/{pid}/export/md" download>Markdown</a>'
+            f'<a class="action-btn primary" href="/api/papers/{pid}/export/pdf{v_q}" download>PDF 다운로드</a>'
+            f'<a class="action-btn" href="/api/papers/{pid}/export/html{v_q}" download>오프라인 HTML</a>'
+            f'<a class="action-btn" href="/api/papers/{pid}/export/md{v_q}" download>Markdown</a>'
             f'<a class="action-btn" href="{html_url}" target="_blank" rel="noopener noreferrer">arXiv 원문</a>'
             f"</div>"
         )
     elif mode == "offline":
         links = (
-            f'<p class="offline-note">오프라인 저장본 · arXiv 원문: '
+            f'<p class="offline-note">오프라인 저장본 ({ver_pill_text}) · arXiv 원문: '
             f'<a href="{html_url}" target="_blank" rel="noopener noreferrer">{html_url}</a></p>'
         )
 
@@ -318,7 +342,9 @@ def _render_hero_html(bundle: PaperBundle, *, mode: RenderMode) -> str:
         f'<header class="paper-hero">'
         f'<div class="hero-meta-row">'
         f'<span class="arxiv-pill">arXiv:{arxiv_id}</span>'
+        f'<span class="version-pill">{ver_pill_text}</span>'
         f'<span class="review-badge {badge_cls}">{html.escape(badge_text)}</span>'
+        f"{version_switcher}"
         f"</div>"
         f'<h1 class="paper-title">{title}</h1>'
         f'<p class="paper-authors">{authors}</p>'
@@ -348,6 +374,7 @@ def _render_reader_shell(
 ) -> str:
     title = html.escape(bundle.paper.title)
     pid = html.escape(bundle.paper.paper_id)
+    vid = html.escape(bundle.version_id)
     hero_html = _render_hero_html(bundle, mode=mode)
 
     if mode == "print":
@@ -377,7 +404,7 @@ def _render_reader_shell(
         f'<title>{title} · ArXtract</title>\n'
         f"{head_assets}\n"
         f"</head>\n"
-        f'<body data-paper-id="{pid}" data-mode="{mode}">\n'
+        f'<body data-paper-id="{pid}" data-version-id="{vid}" data-mode="{mode}">\n'
         f'<header class="reader-topbar">\n'
         f'  <div class="topbar-left">{back_link}'
         f'    <button type="button" id="toc-toggle" class="icon-btn" aria-expanded="false" aria-controls="toc-drawer">목차</button>'

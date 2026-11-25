@@ -13,7 +13,10 @@ from arxtract.llm import (
     LLMHTTPError,
     LLMProtocolError,
     LLMResponseTruncatedError,
+    LLMValidationError,
     OpenAICompatibleLLMClient,
+    complete_with_retry,
+    find_cjk_leakage,
     parse_json_response,
 )
 
@@ -141,6 +144,152 @@ class TestLLMClient(unittest.TestCase):
             parse_json_response("[1, 2, 3]")
         with self.assertRaises(LLMProtocolError):
             parse_json_response("{not json")
+
+    def test_sends_json_schema_when_enabled(self) -> None:
+        def handler(path: str, body: dict[str, Any]):
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"units": []}'}}],
+            }
+
+        schema = {"type": "object", "properties": {"units": {"type": "array"}}, "required": ["units"]}
+        with _StubServer(handler) as srv:
+            cfg = AppConfig(llm_url=srv.base_url, llm_use_json_schema=True)
+            client = OpenAICompatibleLLMClient(cfg)
+            try:
+                client.complete(
+                    [{"role": "user", "content": "hi"}],
+                    json_schema=schema,
+                    schema_name="extract_units",
+                )
+            finally:
+                client.close()
+
+            self.assertEqual(
+                srv.requests[0][1]["response_format"],
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "extract_units",
+                        "schema": schema,
+                        "strict": True,
+                    },
+                },
+            )
+
+    def test_complete_with_retry_self_heals_and_exhausts(self) -> None:
+        attempts = 0
+
+        def handler(path: str, body: dict[str, Any]):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return 200, {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "{bad json"}}],
+                }
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"value": 42}'}}],
+            }
+
+        with _StubServer(handler) as srv:
+            cfg = AppConfig(llm_url=srv.base_url, llm_max_retries=2)
+            client = OpenAICompatibleLLMClient(cfg)
+            try:
+                _, parsed = complete_with_retry(
+                    client,
+                    [{"role": "system", "content": "sys"}, {"role": "user", "content": "{}"}],
+                    lambda resp: parse_json_response(resp.content),
+                    config=cfg,
+                    stage="extract",
+                    label="S1#1",
+                )
+                self.assertEqual(parsed, {"value": 42})
+                self.assertEqual(len(srv.requests), 2)
+                retry_msgs = srv.requests[1][1]["messages"]
+                self.assertGreater(len(retry_msgs), 2)
+                self.assertIn("failed validation", retry_msgs[-1]["content"])
+            finally:
+                client.close()
+
+        def always_invalid_handler(path: str, body: dict[str, Any]):
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"value": "bad"}'}}],
+            }
+
+        def _require_int(resp) -> dict[str, Any]:
+            obj = parse_json_response(resp.content)
+            if not isinstance(obj.get("value"), int):
+                raise LLMValidationError("value must be int")
+            return obj
+
+        with _StubServer(always_invalid_handler) as srv:
+            cfg = AppConfig(llm_url=srv.base_url, llm_max_retries=1)
+            client = OpenAICompatibleLLMClient(cfg)
+            try:
+                with self.assertRaises(LLMValidationError):
+                    complete_with_retry(
+                        client,
+                        [{"role": "user", "content": "{}"}],
+                        _require_int,
+                        config=cfg,
+                        stage="plan",
+                        label="content-plan",
+                    )
+                self.assertEqual(len(srv.requests), 2)
+            finally:
+                client.close()
+
+    def test_find_cjk_leakage_and_retry(self) -> None:
+        self.assertEqual(find_cjk_leakage("원论文的 기술 내용과 论文的 요약"), ["论文的"])
+        self.assertEqual(find_cjk_leakage("원论文的 기술 내용", allow_from_source="Author 论文的"), [])
+
+        calls = 0
+
+        def handler(path: str, body: dict[str, Any]):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return 200, {
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"summary": "원论文的 설명"}'}}],
+                }
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"summary": "원 논문의 설명"}'}}],
+            }
+
+        with _StubServer(handler) as srv:
+            cfg = AppConfig(llm_url=srv.base_url, output_language="ko", llm_max_retries=2)
+            client = OpenAICompatibleLLMClient(cfg)
+            try:
+                _, parsed = complete_with_retry(
+                    client,
+                    [{"role": "user", "content": "{}"}],
+                    lambda resp: parse_json_response(resp.content),
+                    config=cfg,
+                    stage="review",
+                    label="global",
+                )
+                self.assertEqual(parsed, {"summary": "원 논문의 설명"})
+                self.assertEqual(len(srv.requests), 2)
+            finally:
+                client.close()
+
+        # English output ignores CJK leakage check.
+        calls = 0
+        with _StubServer(handler) as srv:
+            cfg_en = AppConfig(llm_url=srv.base_url, output_language="en", llm_max_retries=2)
+            client = OpenAICompatibleLLMClient(cfg_en)
+            try:
+                _, parsed = complete_with_retry(
+                    client,
+                    [{"role": "user", "content": "{}"}],
+                    lambda resp: parse_json_response(resp.content),
+                    config=cfg_en,
+                    stage="review",
+                    label="global",
+                )
+                self.assertEqual(parsed, {"summary": "원论文的 설명"})
+                self.assertEqual(len(srv.requests), 1)
+            finally:
+                client.close()
 
 
 if __name__ == "__main__":

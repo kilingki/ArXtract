@@ -10,7 +10,279 @@ PROMPT_VERSIONS: dict[str, str] = {
     "integrate": "integrate-v1",
     "plan": "plan-v3",
     "write": "write-v3",
-    "review": "review-v2",
+    "review": "review-v3",
+}
+
+_KNOWLEDGE_CATEGORIES: list[str] = [
+    "problem_motivation",
+    "background_definition",
+    "prior_limitation",
+    "core_contribution",
+    "method_architecture",
+    "math_formulation",
+    "experiment_setup",
+    "experiment_result",
+    "limitation_assumption",
+]
+
+_CLAIM_TYPES: list[str] = [
+    "paper_claim",
+    "background_fact",
+    "experimental_finding",
+    "limitation",
+]
+
+_RELATION_TYPES: list[str] = [
+    "prerequisite_of",
+    "implements",
+    "evaluates",
+    "contrasts_with",
+    "supports",
+    "limits",
+    "uses_equation",
+]
+
+EXTRACT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["units"],
+    "properties": {
+        "units": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "category",
+                    "topic",
+                    "title",
+                    "summary",
+                    "key_points",
+                    "equations",
+                    "figures",
+                    "tables",
+                    "source_locs",
+                    "evidence_quotes",
+                    "claim_type",
+                ],
+                "properties": {
+                    "category": {"type": "string", "enum": _KNOWLEDGE_CATEGORIES},
+                    "topic": {"type": "string"},
+                    "title": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "key_points": {"type": "array", "items": {"type": "string"}},
+                    "equations": {"type": "array", "items": {"type": "string"}},
+                    "figures": {"type": "array", "items": {"type": "string"}},
+                    "tables": {"type": "array", "items": {"type": "string"}},
+                    "source_locs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "evidence_quotes": {"type": "array", "items": {"type": "string"}},
+                    "claim_type": {"type": "string", "enum": _CLAIM_TYPES},
+                },
+            },
+        }
+    },
+}
+
+INTEGRATE_BATCH_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["units", "merge_notes"],
+    "properties": {
+        "units": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "category",
+                    "topic",
+                    "title",
+                    "summary",
+                    "detailed_points",
+                    "complementary_aspects",
+                    "claim_type",
+                    "source_eku_ids",
+                    "source_locs",
+                    "equations",
+                    "figures",
+                    "tables",
+                    "evidence_quotes",
+                ],
+                "properties": {
+                    "category": {"type": "string", "enum": _KNOWLEDGE_CATEGORIES},
+                    "topic": {"type": "string"},
+                    "title": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "detailed_points": {"type": "array", "items": {"type": "string"}},
+                    "complementary_aspects": {"type": "array", "items": {"type": "string"}},
+                    "claim_type": {"type": "string", "enum": _CLAIM_TYPES},
+                    "source_eku_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "source_locs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "equations": {"type": "array", "items": {"type": "string"}},
+                    "figures": {"type": "array", "items": {"type": "string"}},
+                    "tables": {"type": "array", "items": {"type": "string"}},
+                    "evidence_quotes": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "merge_notes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["merged_eku_ids", "reason"],
+                "properties": {
+                    "merged_eku_ids": {"type": "array", "items": {"type": "string"}},
+                    "reason": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+INTEGRATE_GLOBAL_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["duplicate_groups", "relations"],
+    "properties": {
+        "duplicate_groups": {
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "string"}},
+        },
+        "relations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["from_id", "to_id", "relation", "description"],
+                "properties": {
+                    "from_id": {"type": "string"},
+                    "to_id": {"type": "string"},
+                    "relation": {"type": "string", "enum": _RELATION_TYPES},
+                    "description": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+PLAN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["learning_goal", "target_audience", "prerequisites", "glossary", "units"],
+    "properties": {
+        "learning_goal": {"type": "string"},
+        "target_audience": {"type": "string"},
+        "prerequisites": {"type": "array", "items": {"type": "string"}},
+        "glossary": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["term", "definition_hint", "introduced_in_unit"],
+                "properties": {
+                    "term": {"type": "string"},
+                    "definition_hint": {"type": "string"},
+                    "introduced_in_unit": {"type": "string"},
+                },
+            },
+        },
+        "units": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "unit_id",
+                    "title",
+                    "objective",
+                    "depth",
+                    "primary_uku_ids",
+                    "reference_uku_ids",
+                    "equation_ids",
+                    "figure_ids",
+                    "table_ids",
+                    "pedagogical_notes",
+                    "source_order_rationale",
+                ],
+                "properties": {
+                    "unit_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "objective": {"type": "string"},
+                    "depth": {"type": "string", "enum": ["overview", "detailed", "deep_dive"]},
+                    "primary_uku_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "reference_uku_ids": {"type": "array", "items": {"type": "string"}},
+                    "equation_ids": {"type": "array", "items": {"type": "string"}},
+                    "figure_ids": {"type": "array", "items": {"type": "string"}},
+                    "table_ids": {"type": "array", "items": {"type": "string"}},
+                    "pedagogical_notes": {"type": "string"},
+                    "source_order_rationale": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+REVIEW_UNIT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["issues"],
+    "properties": {
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["dimension", "severity", "description", "evidence_locs"],
+                "properties": {
+                    "dimension": {"type": "string", "enum": ["completeness", "faithfulness", "redundancy"]},
+                    "severity": {"type": "string", "enum": ["error", "warning"]},
+                    "description": {"type": "string"},
+                    "evidence_locs": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        }
+    },
+}
+
+REVIEW_GLOBAL_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["issues", "assessments"],
+    "properties": {
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["dimension", "severity", "unit_id", "description"],
+                "properties": {
+                    "dimension": {"type": "string", "enum": ["coherence", "redundancy"]},
+                    "severity": {"type": "string", "enum": ["error", "warning"]},
+                    "unit_id": {"type": ["string", "null"]},
+                    "description": {"type": "string"},
+                },
+            },
+        },
+        "assessments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["dimension", "verdict", "summary"],
+                "properties": {
+                    "dimension": {
+                        "type": "string",
+                        "enum": ["completeness", "faithfulness", "redundancy", "coherence"],
+                    },
+                    "verdict": {"type": "string", "enum": ["pass", "warning", "fail"]},
+                    "summary": {"type": "string"},
+                },
+            },
+        },
+    },
 }
 
 
@@ -19,6 +291,7 @@ def _lang_instruction(output_language: str) -> str:
         return (
             "Write natural, rigorous technical Korean for explanations, titles, summaries, and notes. "
             "Keep canonical English technical terms in parentheses on first mention (e.g., 스케일드 닷-프로덕트 어텐션(Scaled Dot-Product Attention)). "
+            "Never output Chinese (Hanzi) characters; use only Korean and English technical terms. "
             "Preserve all LaTeX formulas, numbers, symbols, and proper nouns faithfully."
         )
     return (
@@ -323,6 +596,7 @@ def build_revise_messages(
     existing_markdown: str,
     issues: list[dict[str, Any]],
     primary_ukus: list[dict[str, Any]],
+    reference_ukus: list[dict[str, Any]] | None = None,
     supporting_paragraphs: list[dict[str, str]],
     equations: list[dict[str, Any]],
     figures: list[dict[str, Any]],
@@ -343,6 +617,7 @@ def build_revise_messages(
         "issues_to_fix": issues,
         "existing_markdown": existing_markdown,
         "primary_knowledge_units": primary_ukus,
+        "reference_knowledge_units": reference_ukus or [],
         "supporting_paragraphs": supporting_paragraphs,
         "planned_equations": equations,
         "planned_figures": figures,
@@ -362,20 +637,31 @@ def build_review_unit_messages(
     draft_markdown: str,
     assigned_ukus: list[dict[str, Any]],
     supporting_paragraphs: list[dict[str, str]],
+    reference_ukus: list[dict[str, Any]] | None = None,
+    equations: list[dict[str, Any]] | None = None,
+    figures: list[dict[str, Any]] | None = None,
+    tables: list[dict[str, Any]] | None = None,
     output_language: str,
 ) -> list[dict[str, str]]:
     """Build messages for Stage 5 unit-level verification against assigned UKUs and source text."""
+    note_label = "보충 해설:" if output_language == "ko" else "Explanatory Note:"
     system = (
         "You are a strict scientific content reviewer for ArXtract.\n"
-        "Evaluate the draft unit ONLY against its assigned Knowledge Units and supporting source paragraphs.\n"
+        "Ground truth for this unit includes ALL provided materials: `assigned_ukus`, `reference_ukus`, "
+        "`supporting_paragraphs`, `planned_equations`, `planned_figures`, and `planned_tables`.\n"
+        "Any number, metric, hyperparameter, or symbol present in `planned_tables`, `planned_equations`, "
+        "`planned_figures`, or `reference_ukus` is grounded — NEVER flag it as hallucination.\n"
+        "Separate evaluation rules for body claims vs. explanatory blockquotes:\n"
+        "- Main body claims and `[loc_id]` inline citations: strictly verify factual accuracy and quantitative fidelity against the provided ground-truth materials.\n"
+        f"- Explanatory blockquotes (`> **{note_label}** ...`): pedagogical intuition, analogies, and high-level interpretation are explicitly allowed by the writing guidelines. Flag a `faithfulness` error in an explanatory note ONLY if it directly contradicts the source paper or invents fake experimental numbers/citations.\n"
         "Check three dimensions:\n"
         "1. completeness: Are all assigned UKU core points, numbers, and formulas accurately covered?\n"
-        "2. faithfulness: Are all claims, numbers, equations, and citations faithful to the source text without hallucination?\n"
+        "2. faithfulness: Are verifiable claims, numbers, equations, and citations faithful to the ground-truth materials?\n"
         "3. redundancy: Is there unnecessary repetition inside this unit?\n"
         "Severity rules:\n"
-        "- Use 'error' ONLY for factual distortion, fabricated numbers/claims, missing core assigned UKUs/equations, or invalid citations.\n"
-        "- Use 'warning' for minor polish, mild verbosity, or stylistic suggestions.\n"
-        "- Keep each `description` concise (1-2 short sentences) and return at most the 6 highest-impact issues.\n"
+        "- Use 'error' ONLY for clear factual contradiction/distortion, fabricated numbers/claims unsupported by any provided material, missing core assigned UKUs/equations, or invalid citations.\n"
+        "- Use 'warning' for minor polish, mild verbosity, or non-critical omissions.\n"
+        "- Output concise 1-2 sentence descriptions directly without thinking-aloud monologues; return at most the 6 highest-impact issues.\n"
         f"{_lang_instruction(output_language)}\n"
         "Respond with ONLY a valid JSON object: {\"issues\": [{\"dimension\": \"completeness | faithfulness | redundancy\", \"severity\": \"error | warning\", \"description\": \"...\", \"evidence_locs\": [\"...\"]}]}"
     )
@@ -384,7 +670,11 @@ def build_review_unit_messages(
         "unit_title": unit_title,
         "draft_markdown": draft_markdown,
         "assigned_ukus": assigned_ukus,
+        "reference_ukus": reference_ukus or [],
         "supporting_paragraphs": supporting_paragraphs,
+        "planned_equations": equations or [],
+        "planned_figures": figures or [],
+        "planned_tables": tables or [],
     }
     return [
         {"role": "system", "content": system},
@@ -399,12 +689,15 @@ def build_review_global_messages(
     unit_summaries: list[dict[str, Any]],
     defined_terms: dict[str, str],
     deterministic_summary: dict[str, Any],
+    unit_issues_summary: list[dict[str, Any]] | None = None,
     output_language: str,
 ) -> list[dict[str, str]]:
     """Build messages for Stage 5 global coherence and cross-unit redundancy review."""
     system = (
         "You are performing global coherence and cross-unit redundancy evaluation for ArXtract.\n"
         "Evaluate the learning sequence, concept transitions, and whether any units unnecessarily repeat the same material.\n"
+        "Ensure each dimension's assessment `verdict` and `summary` are strictly consistent with `deterministic_summary` "
+        "and `active_unit_issues` (never claim 'no errors found' if `active_unit_issues` or `deterministic_summary` records errors in that dimension).\n"
         "Return issues (if any, max 6 concise 1-2 sentence items) plus overall 1-2 sentence assessments for all four dimensions: "
         "completeness, faithfulness, redundancy, coherence.\n"
         f"{_lang_instruction(output_language)}\n"
@@ -416,6 +709,7 @@ def build_review_global_messages(
         "unit_summaries": unit_summaries,
         "defined_terms": defined_terms,
         "deterministic_summary": deterministic_summary,
+        "active_unit_issues": unit_issues_summary or [],
         "required_json_schema": {
             "issues": [
                 {

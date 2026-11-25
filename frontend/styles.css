@@ -177,6 +177,28 @@ input[type="search"] {
   font-weight: 700;
 }
 
+.version-pill {
+  display: inline-block;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: #e3ecfa;
+  color: var(--accent-strong);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.version-select {
+  min-height: 1.85rem;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid #b8c7db;
+  border-radius: 0.45rem;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
 .review-badge {
   display: inline-block;
   padding: 0.15rem 0.55rem;

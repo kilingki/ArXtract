@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import httpx
 
 from arxtract.config import AppConfig
 from arxtract.schemas import LLMCallRecord
 
+logger = logging.getLogger(__name__)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
+T = TypeVar("T")
 
 
 class LLMError(Exception):
@@ -69,12 +74,23 @@ class LLMClient(Protocol):
         max_tokens: int | None = None,
         temperature: float | None = None,
         json_mode: bool = True,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str = "response",
         stage: str = "",
         label: str = "",
         prompt_version: str = "",
     ) -> LLMResponse: ...
 
     def drain_records(self) -> list[LLMCallRecord]: ...
+
+
+def find_cjk_leakage(text: str, *, allow_from_source: str = "") -> list[str]:
+    """Return unique CJK Unified Ideograph runs in text absent from allow_from_source."""
+    runs = _CJK_RUN_RE.findall(text)
+    if not runs:
+        return []
+    leaked = [run for run in runs if not allow_from_source or run not in allow_from_source]
+    return list(dict.fromkeys(leaked))
 
 
 def parse_json_response(content: str) -> dict[str, Any]:
@@ -148,6 +164,8 @@ class OpenAICompatibleLLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         json_mode: bool = True,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str = "response",
         stage: str = "",
         label: str = "",
         prompt_version: str = "",
@@ -166,8 +184,18 @@ class OpenAICompatibleLLMClient:
             "temperature": effective_temp,
             "chat_template_kwargs": {"enable_thinking": self._config.llm_enable_thinking},
         }
-        if json_mode and self._config.llm_use_json_mode:
-            payload["response_format"] = {"type": "json_object"}
+        if json_mode:
+            if json_schema is not None and self._config.llm_use_json_schema:
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "schema": json_schema,
+                        "strict": True,
+                    },
+                }
+            elif self._config.llm_use_json_mode:
+                payload["response_format"] = {"type": "json_object"}
 
         started = time.perf_counter()
         try:
@@ -243,3 +271,101 @@ class OpenAICompatibleLLMClient:
             duration_sec=duration,
             raw_response=raw,
         )
+
+
+def complete_with_retry(
+    llm: LLMClient,
+    messages: list[dict[str, str]],
+    validator: Callable[[LLMResponse], T],
+    *,
+    config: AppConfig,
+    json_mode: bool = True,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "response",
+    stage: str = "",
+    label: str = "",
+    prompt_version: str = "",
+    allow_cjk_source: str = "",
+    check_cjk: bool = True,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+) -> tuple[LLMResponse, T]:
+    """Call llm.complete with bounded self-healing retries on protocol/validation/CJK errors."""
+    working_messages = list(messages)
+    for attempt in range(config.llm_max_retries + 1):
+        call_label = label if attempt == 0 else f"{label}:retry{attempt}"
+        resp: LLMResponse | None = None
+        call_kwargs: dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "json_mode": json_mode,
+            "stage": stage,
+            "label": call_label,
+            "prompt_version": prompt_version,
+        }
+        if json_schema is not None and config.llm_use_json_schema:
+            call_kwargs["json_schema"] = json_schema
+            call_kwargs["schema_name"] = schema_name
+
+        try:
+            resp = llm.complete(working_messages, **call_kwargs)
+            result = validator(resp)
+        except (LLMProtocolError, LLMValidationError, LLMResponseTruncatedError) as exc:
+            if attempt >= config.llm_max_retries:
+                raise
+            working_messages = list(messages)
+            if isinstance(exc, LLMResponseTruncatedError):
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your previous response was truncated at max_tokens ({exc}). "
+                            "Return a more concise, complete, and valid response."
+                        ),
+                    }
+                )
+            else:
+                if resp is not None and resp.content.strip():
+                    working_messages.append(
+                        {"role": "assistant", "content": resp.content[:1500]}
+                    )
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your previous output failed validation: {exc}\n"
+                            "Fix this error and return the complete, valid output."
+                        ),
+                    }
+                )
+            continue
+
+        if check_cjk and config.llm_detect_cjk_leakage and config.output_language == "ko":
+            leaked = find_cjk_leakage(resp.content, allow_from_source=allow_cjk_source)
+            if leaked:
+                if attempt < config.llm_max_retries:
+                    working_messages = list(messages)
+                    working_messages.append(
+                        {"role": "assistant", "content": resp.content[:1500]}
+                    )
+                    working_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous output contained unexpected Chinese/Hanzi characters "
+                                f"({', '.join(leaked[:5])}). Rewrite the complete output strictly in "
+                                "natural Korean and English technical terms with zero Chinese/Hanzi characters."
+                            ),
+                        }
+                    )
+                    continue
+                logger.warning(
+                    "CJK leakage detected on final attempt (stage=%r, label=%r): %s",
+                    stage,
+                    call_label,
+                    leaked[:5],
+                )
+
+        return resp, result
+
+    raise AssertionError("Unreachable retry loop exit")

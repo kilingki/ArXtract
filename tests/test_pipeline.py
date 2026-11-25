@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,8 @@ from typing import Any
 from arxtract.config import AppConfig
 from arxtract.llm import LLMResponse
 from arxtract.pipeline import ArXtractPipeline, StageExecutionError
-from arxtract.schemas import LLMCallRecord
+from arxtract.schemas import DimensionAssessment, LLMCallRecord, ReviewIssue
+from arxtract.stages.review import _build_final_assessments, _equation_present
 from arxtract.storage import PaperStore
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "sample_arxiv.html"
@@ -26,11 +28,18 @@ class MockLLMClient:
         bad_extract_loc: bool = False,
         persistent_error_on_lu02: bool = False,
         fail_write_once: bool = False,
+        malformed_extract_once_label: str | None = None,
+        fail_extract_label: str | None = None,
+        fail_integrate_label: str | None = None,
     ) -> None:
         self.bad_extract_loc = bad_extract_loc
         self.persistent_error_on_lu02 = persistent_error_on_lu02
         self.fail_write_once = fail_write_once
+        self.malformed_extract_once_label = malformed_extract_once_label
+        self.fail_extract_label = fail_extract_label
+        self.fail_integrate_label = fail_integrate_label
         self.calls: list[tuple[str, str]] = []
+        self.recorded_requests: list[tuple[str, str, list[dict[str, str]], dict[str, Any]]] = []
         self._records: list[LLMCallRecord] = []
 
     def drain_records(self) -> list[LLMCallRecord]:
@@ -45,13 +54,17 @@ class MockLLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         json_mode: bool = True,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str = "response",
         stage: str = "",
         label: str = "",
         prompt_version: str = "",
     ) -> LLMResponse:
         self.calls.append((stage, label))
         payload = json.loads(messages[1]["content"])
-        content = self._dispatch(stage, label, payload)
+        self.recorded_requests.append((stage, label, messages, payload))
+        base_label = re.sub(r":retry\d+$", "", label)
+        content = self._dispatch(stage, base_label, label, payload)
         self._records.append(
             LLMCallRecord(
                 stage=stage,
@@ -75,8 +88,14 @@ class MockLLMClient:
             raw_response={},
         )
 
-    def _dispatch(self, stage: str, label: str, payload: dict[str, Any]) -> str:
+    def _dispatch(self, stage: str, label: str, raw_label: str, payload: dict[str, Any]) -> str:
         if stage == "extract":
+            if self.malformed_extract_once_label == raw_label:
+                self.malformed_extract_once_label = None
+                return "{not valid json"
+            if self.fail_extract_label == label:
+                self.fail_extract_label = None
+                return "{broken extract chunk"
             locs = payload["allowed_locs"]
             if self.bad_extract_loc and label.startswith("S1"):
                 locs = ["S99.p99"]
@@ -110,6 +129,9 @@ class MockLLMClient:
             )
 
         if stage == "integrate":
+            if self.fail_integrate_label == label:
+                self.fail_integrate_label = None
+                return "{broken integrate batch"
             if label == "global-consolidate":
                 units = payload["units"]
                 rels = []
@@ -274,7 +296,7 @@ class MockLLMClient:
                 ]
                 return "\n".join(lines)
 
-            if label == "global-coherence":
+            if label.startswith("global-coherence"):
                 return json.dumps(
                     {
                         "issues": [],
@@ -339,7 +361,7 @@ class TestPipeline(unittest.TestCase):
 
     def test_mid_stage_rerun_and_resume_after_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = AppConfig(data_dir=Path(tmp))
+            cfg = AppConfig(data_dir=Path(tmp), llm_max_retries=0)
             mock = MockLLMClient(fail_write_once=True)
             pipeline = ArXtractPipeline(cfg, llm_client=mock)
 
@@ -417,6 +439,160 @@ class TestPipeline(unittest.TestCase):
             _extract_inline_citations(sample),
             ["S3.SS2.SSS1.p1", "S3.E1", "Sx1.F3"],
         )
+
+    def test_review_unit_receives_media_and_reference_context_and_rechecks_global(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(data_dir=Path(tmp), output_language="ko")
+            mock = MockLLMClient(persistent_error_on_lu02=True)
+            pipeline = ArXtractPipeline(cfg, llm_client=mock)
+            pipeline.run("2401.00001", html_file=FIXTURE_PATH)
+
+            unit_reqs = [
+                (lbl, msgs, pl)
+                for st, lbl, msgs, pl in mock.recorded_requests
+                if st == "review" and lbl == "unit-LU-02"
+            ]
+            self.assertEqual(len(unit_reqs), 1)
+            _, msgs, payload = unit_reqs[0]
+            self.assertIn("planned_tables", payload)
+            self.assertIn("planned_equations", payload)
+            self.assertIn("planned_figures", payload)
+            self.assertIn("reference_ukus", payload)
+            self.assertTrue(len(payload["planned_tables"]) >= 1)
+            self.assertTrue(len(payload["planned_equations"]) >= 1)
+            self.assertTrue(len(payload["planned_figures"]) >= 1)
+            self.assertTrue(len(payload["reference_ukus"]) >= 1)
+            self.assertIn("보충 해설:", msgs[0]["content"])
+
+            review_labels = [lbl for st, lbl in mock.calls if st == "review"]
+            self.assertIn("global-coherence", review_labels)
+            self.assertIn("global-coherence-recheck", review_labels)
+
+    def test_build_final_assessments_prevents_verdict_summary_contradiction(self) -> None:
+        base = [
+            DimensionAssessment(dimension="completeness", verdict="pass", summary="완벽함"),
+            DimensionAssessment(dimension="faithfulness", verdict="pass", summary="기술적 오류나 왜곡이 발견되지 않았습니다."),
+            DimensionAssessment(dimension="redundancy", verdict="warning", summary="약간의 중복 있음"),
+            DimensionAssessment(dimension="coherence", verdict="pass", summary="일관적임"),
+        ]
+        issues = [
+            ReviewIssue(
+                issue_id="UNIT-LU-03-01",
+                dimension="faithfulness",
+                severity="error",
+                unit_id="LU-03",
+                description="Mock error",
+                source="llm",
+            )
+        ]
+        final = {a.dimension: a for a in _build_final_assessments(base, issues, output_language="ko")}
+        self.assertEqual(final["faithfulness"].verdict, "fail")
+        self.assertNotIn("발견되지 않았습니다", final["faithfulness"].summary)
+        self.assertIn("LU-03", final["faithfulness"].summary)
+        # Redundancy shifted from warning -> pass, so stale warning summary must not be reused.
+        self.assertEqual(final["redundancy"].verdict, "pass")
+        self.assertNotEqual(final["redundancy"].summary, "약간의 중복 있음")
+        # Matching verdict keeps base summary.
+        self.assertEqual(final["completeness"].summary, "완벽함")
+
+    def test_equation_present_latex_normalization(self) -> None:
+        eq_sin = r"PE_{(pos,2i)}=sin(pos/10000^{2i/d_{\text{model}}})"
+        eq_cos = r"PE_{(pos,2i+1)}=cos(pos/10000^{2i/d_{\text{model}}})"
+        md_sin = r"$$PE_{(pos,2i)} = \sin\left(\frac{pos}{10000^{2i/d_{\text{model}}}}\right)$$"
+        md_cos = r"$$PE_{(pos,2i+1)} = \cos\left(\frac{pos}{10000^{2i/d_{\text{model}}}}\right)$$"
+
+        self.assertTrue(_equation_present("S3.Ex4", None, eq_sin, md_sin))
+        self.assertTrue(_equation_present("S3.Ex5", None, eq_cos, md_cos))
+        # sin formula alone must NOT satisfy cos formula.
+        self.assertFalse(_equation_present("S3.Ex5", None, eq_cos, md_sin, used_equations=["S3.Ex5"]))
+        # \top vs ^T normalization.
+        self.assertTrue(
+            _equation_present(
+                "S3.E1",
+                None,
+                r"\mathrm{Attention}(Q,K,V)=\mathrm{softmax}(\frac{QK^{T}}{\sqrt{d_{k}}})V",
+                r"$$\text{Attention}(Q, K, V) = \operatorname{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$$",
+            )
+        )
+        # Genuinely absent equation stays false.
+        self.assertFalse(_equation_present("S5.E3", None, r"lrate=d_{\text{model}}^{-0.5}", "No math here."))
+
+    def test_extract_retry_and_intermediate_cache_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Self-healing retry succeeds on malformed 1st attempt.
+            cfg_retry = AppConfig(data_dir=Path(tmp) / "retry", llm_max_retries=2)
+            mock_retry = MockLLMClient(malformed_extract_once_label="S1#1")
+            p_retry = ArXtractPipeline(cfg_retry, llm_client=mock_retry)
+            manifest = p_retry.run("2401.00001", html_file=FIXTURE_PATH, to_stage="extract")
+            self.assertEqual(manifest.stages["extract"].status, "completed")
+            self.assertIn(("extract", "S1#1:retry1"), mock_retry.calls)
+
+            # 2) Failed extract preserves completed chunk caches across resume; --force clears cache.
+            cfg_cache = AppConfig(data_dir=Path(tmp) / "cache", llm_max_retries=0)
+            mock_cache = MockLLMClient(fail_extract_label="S2#1")
+            p_cache = ArXtractPipeline(cfg_cache, llm_client=mock_cache)
+            with self.assertRaises(StageExecutionError):
+                p_cache.run("2401.00001", html_file=FIXTURE_PATH, to_stage="extract")
+
+            # Resume: abstract#1 and S1#1 hit cache and are not called again.
+            mock_cache.calls.clear()
+            p_cache.run("2401.00001", html_file=FIXTURE_PATH, to_stage="extract")
+            resumed_extract_labels = [lbl for st, lbl in mock_cache.calls if st == "extract"]
+            self.assertNotIn("abstract#1", resumed_extract_labels)
+            self.assertNotIn("S1#1", resumed_extract_labels)
+            self.assertIn("S2#1", resumed_extract_labels)
+
+            store = PaperStore(cfg_cache.data_dir, "2401.00001")
+            eku_ids = [u.eku_id for u in store.load_extracted().units]
+            self.assertEqual(eku_ids, [f"EKU-{i:04d}" for i in range(1, len(eku_ids) + 1)])
+
+            # Integrate intermediate cache: fail on global-consolidate, resume reuses batch-1 cache.
+            mock_cache.fail_integrate_label = "global-consolidate"
+            with self.assertRaises(StageExecutionError):
+                p_cache.run("2401.00001", html_file=FIXTURE_PATH, to_stage="integrate")
+
+            mock_cache.calls.clear()
+            p_cache.run("2401.00001", html_file=FIXTURE_PATH, to_stage="integrate")
+            resumed_int_labels = [lbl for st, lbl in mock_cache.calls if st == "integrate"]
+            self.assertEqual(resumed_int_labels, ["global-consolidate"])
+
+            # --force clears stage cache and invokes all extract chunks again.
+            mock_cache.calls.clear()
+            p_cache.run("2401.00001", html_file=FIXTURE_PATH, from_stage="extract", to_stage="extract", force=True)
+            forced_extract_labels = [lbl for st, lbl in mock_cache.calls if st == "extract"]
+            self.assertIn("abstract#1", forced_extract_labels)
+            self.assertIn("S1#1", forced_extract_labels)
+
+    def test_pipeline_fork_version_preserves_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(data_dir=Path(tmp))
+            mock = MockLLMClient()
+            pipeline = ArXtractPipeline(cfg, llm_client=mock)
+
+            m_v1 = pipeline.run("2401.00001", html_file=FIXTURE_PATH, label="baseline")
+            self.assertEqual(m_v1.version_id, "v1")
+            v1_store = PaperStore(Path(tmp), "2401.00001", version_id="v1")
+            v1_report_before = v1_store.load_review_report().model_dump(mode="json")
+
+            mock.calls.clear()
+            mock.persistent_error_on_lu02 = True
+            m_v2 = pipeline.run(
+                "2401.00001",
+                fork_from="v1",
+                label="strict-recheck",
+                from_stage="review",
+                force=True,
+                html_file=FIXTURE_PATH,
+            )
+            self.assertEqual(m_v2.version_id, "v2")
+            self.assertEqual(m_v2.forked_from, "v1")
+            self.assertEqual(m_v2.label, "strict-recheck")
+            self.assertEqual({st for st, _ in mock.calls}, {"review"})
+
+            v2_store = PaperStore(Path(tmp), "2401.00001", version_id="v2")
+            self.assertEqual(v1_store.load_review_report().model_dump(mode="json"), v1_report_before)
+            self.assertEqual(v2_store.load_review_report().status, "issues_remaining")
+            self.assertEqual(PaperStore.list_versions(Path(tmp), "2401.00001"), ["v1", "v2"])
 
 
 if __name__ == "__main__":

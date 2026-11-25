@@ -528,6 +528,9 @@ class PaperManifest(BaseModel):
 
     schema_version: str = "1.0"
     paper_id: str
+    version_id: str = "v1"
+    forked_from: str | None = None
+    label: str | None = None
     arxiv_url: str
     created_at: str
     updated_at: str

@@ -7,9 +7,11 @@ from collections import Counter
 from typing import Any
 
 from arxtract.config import AppConfig
-from arxtract.llm import LLMClient, LLMValidationError, parse_json_response
+from arxtract.llm import LLMClient, LLMValidationError, complete_with_retry, parse_json_response
 from arxtract.prompts import (
     PROMPT_VERSIONS,
+    REVIEW_GLOBAL_JSON_SCHEMA,
+    REVIEW_UNIT_JSON_SCHEMA,
     build_review_global_messages,
     build_review_unit_messages,
     build_revise_messages,
@@ -41,8 +43,172 @@ _SINGLE_LOC_RE = re.compile(
     r"^(?:abstract\d+(?:\.\d+)*|S(?:x?\d+)(?:\.[A-Za-z0-9_-]+)*|sec-\d+(?:\.[A-Za-z0-9_-]+)*)$"
 )
 _WORD_RE = re.compile(r"[a-zA-Z0-9가-힣]{2,}")
+_MATH_SEGMENT_RE = re.compile(
+    r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|\\\((.+?)\\\)|(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)",
+    re.DOTALL,
+)
+_LATEX_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_CRITICAL_MATH_FUNCS = frozenset(
+    {"sin", "cos", "tan", "log", "exp", "max", "min", "softmax", "sum", "prod", "int"}
+)
+_LAYOUT_MACROS_RE = re.compile(
+    r"\\(?:left|right)\."
+    r"|\\(?:left|right|bigl|bigr|Bigl|Bigr|biggl|biggr|Biggl|Biggr"
+    r"|displaystyle|textstyle|scriptstyle|scriptscriptstyle|quad|qquad)(?![a-zA-Z])"
+    r"|\\[,;:!]|~"
+)
+_FONT_WRAPPER_RE = re.compile(
+    r"\\(?:mathrm|text|operatorname|mathbf|mathcal|mathit|boldsymbol|mathsf|mathtt|textbf|textit)(?![a-zA-Z])"
+)
+_FRAC_CMD_RE = re.compile(r"\\(?:d|t)?frac(?![a-zA-Z])")
 
 
+def _extract_brace_group(text: str, start: int) -> tuple[str, int] | None:
+    n = len(text)
+    pos = start
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return None
+    if text[pos] != "{":
+        return text[pos], pos + 1
+    depth = 0
+    begin = pos + 1
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\" and pos + 1 < n:
+            pos += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[begin:pos], pos + 1
+        pos += 1
+    return None
+
+
+def _has_top_level_add_sub(expr: str) -> bool:
+    depth = 0
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "\\" and i + 1 < len(expr):
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch in "+-":
+            return True
+        i += 1
+    return False
+
+
+def _expand_latex_frac(text: str) -> str:
+    out: list[str] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        match = _FRAC_CMD_RE.match(text, idx)
+        if match:
+            num = _extract_brace_group(text, match.end())
+            if num is not None:
+                den = _extract_brace_group(text, num[1])
+                if den is not None:
+                    num_str = _expand_latex_frac(num[0].strip())
+                    den_str = _expand_latex_frac(den[0].strip())
+                    if _has_top_level_add_sub(num_str):
+                        num_str = f"({num_str})"
+                    if _has_top_level_add_sub(den_str):
+                        den_str = f"({den_str})"
+                    out.append(f"{num_str}/{den_str}")
+                    idx = den[1]
+                    continue
+        out.append(text[idx])
+        idx += 1
+    return "".join(out)
+
+
+def _normalize_latex(text: str) -> str:
+    cleaned = _LAYOUT_MACROS_RE.sub("", text)
+    cleaned = re.sub(r"\\top(?![a-zA-Z])", "T", cleaned)
+    cleaned = re.sub(r"\\(?:cdot|times)(?![a-zA-Z])", "*", cleaned)
+    cleaned = re.sub(r"\\(?:ldots|cdots|dots)(?![a-zA-Z])", "...", cleaned)
+    cleaned = cleaned.replace(r"\_", "_")
+    cleaned = _FONT_WRAPPER_RE.sub("", cleaned)
+    cleaned = _expand_latex_frac(cleaned)
+    cleaned = re.sub(r"\\([a-zA-Z]+)", r"\1", cleaned)
+    cleaned = cleaned.replace("{", "").replace("}", "")
+    cleaned = re.sub(r"\s+", "", cleaned)
+    return cleaned.lower()
+
+
+def _extract_math_segments(markdown: str) -> list[str]:
+    segments: list[str] = []
+    for match in _MATH_SEGMENT_RE.finditer(markdown):
+        for grp in match.groups():
+            if grp and grp.strip():
+                segments.append(grp)
+                break
+    return segments
+
+
+def _latex_tokens(norm_latex: str) -> set[str]:
+    return set(_LATEX_TOKEN_RE.findall(norm_latex))
+
+
+def _equation_present(
+    eq_id: str,
+    eq_number: str | None,
+    eq_latex: str,
+    markdown: str,
+    *,
+    used_equations: list[str] | None = None,
+) -> bool:
+    if eq_id in markdown:
+        return True
+    if eq_number and f"({eq_number})" in markdown:
+        return True
+    compact_latex = re.sub(r"\s+", "", eq_latex)
+    compact_md = re.sub(r"\s+", "", markdown)
+    if len(compact_latex) >= 6:
+        probe = compact_latex[: min(24, len(compact_latex))]
+        if probe in compact_md:
+            return True
+
+    norm_eq = _normalize_latex(eq_latex)
+    if not norm_eq:
+        return False
+
+    norm_md = _normalize_latex(markdown)
+    if len(norm_eq) >= 6 and norm_eq in norm_md:
+        return True
+
+    eq_tokens = _latex_tokens(norm_eq)
+    eq_funcs = eq_tokens & _CRITICAL_MATH_FUNCS
+    is_meta_used = bool(used_equations and eq_id in used_equations)
+
+    for seg in _extract_math_segments(markdown):
+        norm_seg = _normalize_latex(seg)
+        if not norm_seg:
+            continue
+        if len(norm_eq) >= 6 and norm_eq in norm_seg:
+            return True
+        if len(norm_seg) >= max(6, int(len(norm_eq) * 0.8)) and norm_seg in norm_eq:
+            return True
+        seg_tokens = _latex_tokens(norm_seg)
+        if not eq_funcs.issubset(seg_tokens):
+            continue
+        if eq_tokens and seg_tokens:
+            jaccard = len(eq_tokens & seg_tokens) / len(eq_tokens | seg_tokens)
+            if len(eq_tokens) >= 4 and jaccard >= 0.80:
+                return True
+            if is_meta_used and len(eq_tokens) >= 3 and jaccard >= 0.72:
+                return True
+    return False
 def _extract_inline_citations(markdown: str) -> list[str]:
     found: list[str] = []
     for bracket_inner in _BRACKET_RE.findall(markdown):
@@ -68,20 +234,6 @@ def _shingles(text: str, n: int = 5) -> set[tuple[str, ...]]:
     if len(tokens) < n:
         return set()
     return {tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1)}
-
-
-def _equation_present(eq_id: str, eq_number: str | None, eq_latex: str, markdown: str) -> bool:
-    if eq_id in markdown:
-        return True
-    if eq_number and f"({eq_number})" in markdown:
-        return True
-    compact_latex = re.sub(r"\s+", "", eq_latex)
-    compact_md = re.sub(r"\s+", "", markdown)
-    if len(compact_latex) >= 6:
-        probe = compact_latex[: min(24, len(compact_latex))]
-        if probe in compact_md:
-            return True
-    return False
 
 
 def _run_deterministic_checks(
@@ -141,7 +293,13 @@ def _run_deterministic_checks(
         unit_missing_eqs = [
             eid
             for eid in planned.equation_ids
-            if not _equation_present(eid, eq_map[eid].number, eq_map[eid].latex, draft.markdown)
+            if not _equation_present(
+                eid,
+                eq_map[eid].number,
+                eq_map[eid].latex,
+                draft.markdown,
+                used_equations=draft.used_equations,
+            )
         ]
         if unit_missing_eqs:
             missing_eqs[draft.unit_id] = unit_missing_eqs
@@ -328,55 +486,38 @@ def _review_single_unit_with_llm(
         draft_markdown=draft.markdown,
         assigned_ukus=materials["primary_ukus"],
         supporting_paragraphs=materials["supporting_paragraphs"],
+        reference_ukus=materials["reference_ukus"],
+        equations=materials["equations"],
+        figures=materials["figures"],
+        tables=materials["tables"],
         output_language=config.output_language,
     )
-    resp = llm.complete(
+    _, issues = complete_with_retry(
+        llm,
         messages,
+        lambda resp: _parse_unit_llm_issues(
+            resp.content,
+            unit_id=draft.unit_id,
+            prefix=label_prefix.upper(),
+        ),
+        config=config,
         json_mode=True,
+        json_schema=REVIEW_UNIT_JSON_SCHEMA,
+        schema_name="review_unit_issues",
         stage="review",
         label=f"{label_prefix}-{draft.unit_id}",
         prompt_version=PROMPT_VERSIONS["review"],
+        allow_cjk_source=" ".join(
+            [paper.title, draft.markdown, *(p["text"] for p in materials["supporting_paragraphs"])]
+        ),
     )
-    return _parse_unit_llm_issues(
-        resp.content,
-        unit_id=draft.unit_id,
-        prefix=label_prefix.upper(),
-    )
+    return issues
 
 
-def _review_global_with_llm(
-    paper: StructuredPaper,
-    plan: ContentPlan,
-    drafts: list[DraftUnit],
-    det_result: DeterministicCheckResult,
-    llm: LLMClient,
-    config: AppConfig,
+def _parse_global_llm_response(
+    raw_content: str,
 ) -> tuple[list[ReviewIssue], list[DimensionAssessment]]:
-    toc = [{"unit_id": u.unit_id, "title": u.title, "objective": u.objective} for u in plan.units]
-    unit_summaries = [
-        {"unit_id": d.unit_id, "title": d.title, "summary": d.context_summary}
-        for d in drafts
-    ]
-    merged_terms: dict[str, str] = {}
-    for d in drafts:
-        merged_terms.update(d.defined_terms)
-
-    messages = build_review_global_messages(
-        paper_title=paper.title,
-        toc=toc,
-        unit_summaries=unit_summaries,
-        defined_terms=merged_terms,
-        deterministic_summary=det_result.model_dump(mode="json"),
-        output_language=config.output_language,
-    )
-    resp = llm.complete(
-        messages,
-        json_mode=True,
-        stage="review",
-        label="global-coherence",
-        prompt_version=PROMPT_VERSIONS["review"],
-    )
-    parsed = parse_json_response(resp.content)
+    parsed = parse_json_response(raw_content)
 
     raw_issues = parsed.get("issues", [])
     if not isinstance(raw_issues, list):
@@ -424,11 +565,98 @@ def _review_global_with_llm(
     return issues, assessments
 
 
+def _review_global_with_llm(
+    paper: StructuredPaper,
+    plan: ContentPlan,
+    drafts: list[DraftUnit],
+    det_result: DeterministicCheckResult,
+    llm: LLMClient,
+    config: AppConfig,
+    *,
+    unit_issues: list[ReviewIssue] | None = None,
+    label: str = "global-coherence",
+) -> tuple[list[ReviewIssue], list[DimensionAssessment]]:
+    toc = [{"unit_id": u.unit_id, "title": u.title, "objective": u.objective} for u in plan.units]
+    unit_summaries = [
+        {"unit_id": d.unit_id, "title": d.title, "summary": d.context_summary}
+        for d in drafts
+    ]
+    merged_terms: dict[str, str] = {}
+    for d in drafts:
+        merged_terms.update(d.defined_terms)
+    unit_issues_summary = [
+        {
+            "unit_id": iss.unit_id,
+            "dimension": iss.dimension,
+            "severity": iss.severity,
+            "description": iss.description,
+        }
+        for iss in (unit_issues or [])
+    ]
+
+    messages = build_review_global_messages(
+        paper_title=paper.title,
+        toc=toc,
+        unit_summaries=unit_summaries,
+        defined_terms=merged_terms,
+        deterministic_summary=det_result.model_dump(mode="json"),
+        unit_issues_summary=unit_issues_summary,
+        output_language=config.output_language,
+    )
+    _, result = complete_with_retry(
+        llm,
+        messages,
+        lambda resp: _parse_global_llm_response(resp.content),
+        config=config,
+        json_mode=True,
+        json_schema=REVIEW_GLOBAL_JSON_SCHEMA,
+        schema_name="review_global",
+        stage="review",
+        label=label,
+        prompt_version=PROMPT_VERSIONS["review"],
+        allow_cjk_source=paper.title,
+    )
+    return result
+
+
+def _synthesize_dimension_summary(
+    dim: ReviewDimension,
+    verdict: str,
+    dim_issues: list[ReviewIssue],
+    output_language: str,
+) -> str:
+    err_count = sum(1 for i in dim_issues if i.severity == "error")
+    warn_count = sum(1 for i in dim_issues if i.severity == "warning")
+    units = list(dict.fromkeys(i.unit_id for i in dim_issues if i.unit_id))
+    units_str = ", ".join(units)
+
+    if output_language == "ko":
+        if verdict == "pass":
+            return "남은 이슈 없이 검증 기준을 충족합니다."
+        if err_count > 0:
+            unit_part = f" ({units_str})" if units_str else ""
+            warn_part = f", 경고 {warn_count}건" if warn_count else ""
+            return f"{dim} 차원에서 오류 {err_count}건{warn_part}이 남아 있습니다{unit_part}."
+        unit_part = f" ({units_str})" if units_str else ""
+        return f"{dim} 차원에서 경고 {warn_count}건이 기록되었습니다{unit_part}."
+
+    if verdict == "pass":
+        return "No issues remaining."
+    if err_count > 0:
+        unit_part = f" ({units_str})" if units_str else ""
+        warn_part = f" and {warn_count} warning(s)" if warn_count else ""
+        return f"{err_count} error(s){warn_part} remaining in {dim}{unit_part}."
+    unit_part = f" ({units_str})" if units_str else ""
+    return f"{warn_count} warning(s) recorded in {dim}{unit_part}."
+
+
 def _build_final_assessments(
     base_assessments: list[DimensionAssessment],
     active_issues: list[ReviewIssue],
+    *,
+    output_language: str = "ko",
 ) -> list[DimensionAssessment]:
-    summary_by_dim = {a.dimension: a.summary for a in base_assessments}
+    base_by_dim = {a.dimension: a for a in base_assessments}
     dimensions: tuple[ReviewDimension, ...] = ("completeness", "faithfulness", "redundancy", "coherence")
     result: list[DimensionAssessment] = []
     for dim in dimensions:
@@ -439,9 +667,11 @@ def _build_final_assessments(
             verdict = "warning"
         else:
             verdict = "pass"
-        summary = summary_by_dim.get(dim) or (
-            "No issues remaining." if verdict == "pass" else f"{len(dim_issues)} issue(s) recorded."
-        )
+        base = base_by_dim.get(dim)
+        if base is not None and base.verdict == verdict:
+            summary = base.summary
+        else:
+            summary = _synthesize_dimension_summary(dim, verdict, dim_issues, output_language)
         result.append(DimensionAssessment(dimension=dim, verdict=verdict, summary=summary))
     return result
 
@@ -474,13 +704,22 @@ def run_review(
             label_prefix="unit",
         )
 
+    initial_unit_and_det_issues = [
+        *det_issues,
+        *(iss for uid in [d.unit_id for d in drafts] for iss in unit_llm_issues.get(uid, [])),
+    ]
     global_issues, base_assessments = _review_global_with_llm(
-        paper, plan, drafts, det_result, llm, config
+        paper,
+        plan,
+        drafts,
+        det_result,
+        llm,
+        config,
+        unit_issues=initial_unit_and_det_issues,
     )
 
     initial_issues = [
-        *det_issues,
-        *(iss for uid in [d.unit_id for d in drafts] for iss in unit_llm_issues.get(uid, [])),
+        *initial_unit_and_det_issues,
         *global_issues,
     ]
     initial_error_count = sum(1 for iss in initial_issues if iss.severity == "error")
@@ -541,6 +780,7 @@ def run_review(
                 existing_markdown=draft.markdown,
                 issues=unit_issues_payload,
                 primary_ukus=materials["primary_ukus"],
+                reference_ukus=materials["reference_ukus"],
                 supporting_paragraphs=materials["supporting_paragraphs"],
                 equations=materials["equations"],
                 figures=materials["figures"],
@@ -548,22 +788,27 @@ def run_review(
                 writing_context=ctx.model_dump(mode="json"),
                 output_language=config.output_language,
             )
-            rev_resp = llm.complete(
+            _, (new_md, new_meta) = complete_with_retry(
+                llm,
                 revise_messages,
+                lambda resp, u_id=draft.unit_id, req=set(planned.primary_uku_ids): parse_draft_output(
+                    resp.content,
+                    unit_id=u_id,
+                    required_primary_ukus=req,
+                    all_valid_ukus=all_valid_ukus,
+                    valid_locs=valid_locs,
+                    valid_eqs=valid_eqs,
+                    valid_figs=valid_figs,
+                    valid_tbls=valid_tbls,
+                ),
+                config=config,
                 json_mode=False,
                 stage="review",
                 label=f"revise-{draft.unit_id}",
                 prompt_version=PROMPT_VERSIONS["review"],
-            )
-            new_md, new_meta = parse_draft_output(
-                rev_resp.content,
-                unit_id=draft.unit_id,
-                required_primary_ukus=set(planned.primary_uku_ids),
-                all_valid_ukus=all_valid_ukus,
-                valid_locs=valid_locs,
-                valid_eqs=valid_eqs,
-                valid_figs=valid_figs,
-                valid_tbls=valid_tbls,
+                allow_cjk_source=" ".join(
+                    [paper.title, *(p["text"] for p in materials["supporting_paragraphs"])]
+                ),
             )
             revised_draft = DraftUnit(
                 paper_id=paper.paper_id,
@@ -611,16 +856,25 @@ def run_review(
                 )
             )
 
-        kept_initial_llm = [
-            *(
-                iss
-                for uid in [d.unit_id for d in updated_drafts]
-                if uid not in error_set
-                for iss in unit_llm_issues.get(uid, [])
-            ),
-            *(iss for iss in global_issues if iss.unit_id not in error_set),
+        kept_initial_unit_llm = [
+            iss
+            for uid in [d.unit_id for d in updated_drafts]
+            if uid not in error_set
+            for iss in unit_llm_issues.get(uid, [])
         ]
-        active_issues = [*post_det_issues, *post_revised_unit_issues, *kept_initial_llm]
+        post_unit_and_det_issues = [*post_det_issues, *post_revised_unit_issues, *kept_initial_unit_llm]
+        post_global_issues, post_assessments = _review_global_with_llm(
+            paper,
+            plan,
+            updated_drafts,
+            final_det_result,
+            llm,
+            config,
+            unit_issues=post_unit_and_det_issues,
+            label="global-coherence-recheck",
+        )
+        base_assessments = post_assessments
+        active_issues = [*post_unit_and_det_issues, *post_global_issues]
 
         active_error_keys = {
             (iss.unit_id, iss.dimension)
@@ -644,7 +898,11 @@ def run_review(
     else:
         status = "passed"
 
-    assessments = _build_final_assessments(base_assessments, active_issues)
+    assessments = _build_final_assessments(
+        base_assessments,
+        active_issues,
+        output_language=config.output_language,
+    )
     report = ReviewReport(
         paper_id=paper.paper_id,
         status=status,

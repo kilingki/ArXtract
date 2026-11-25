@@ -6,18 +6,18 @@
 
   let allPapers = [];
 
-  function reviewBadge(paper) {
-    if (!paper.readable) {
-      return { text: paper.corrupted ? "손상됨" : "미완료", cls: "badge-muted" };
+  function reviewBadge(ver) {
+    if (!ver.readable) {
+      return { text: ver.corrupted ? "손상됨" : "미완료", cls: "badge-muted" };
     }
-    if (paper.review_status === "passed") {
+    if (ver.review_status === "passed") {
       return { text: "검증 통과", cls: "badge-pass" };
     }
-    if (paper.review_status === "passed_with_warnings") {
+    if (ver.review_status === "passed_with_warnings") {
       return { text: "경고 있음", cls: "badge-warn" };
     }
-    if (paper.review_status === "issues_remaining") {
-      const n = paper.remaining_error_count ?? 0;
+    if (ver.review_status === "issues_remaining") {
+      const n = ver.remaining_error_count ?? 0;
       return { text: `검토 필요 (${n})`, cls: "badge-fail" };
     }
     return { text: "리뷰 미실행", cls: "badge-muted" };
@@ -57,6 +57,24 @@
     }
 
     for (const paper of visible) {
+      const versions =
+        Array.isArray(paper.versions) && paper.versions.length
+          ? paper.versions
+          : [
+              {
+                version_id: paper.version_id || "v1",
+                label: paper.version_label || null,
+                unit_count: paper.unit_count,
+                review_status: paper.review_status,
+                remaining_error_count: paper.remaining_error_count,
+                readable: paper.readable,
+                updated_at: paper.updated_at,
+                corrupted: paper.corrupted,
+              },
+            ];
+      let selectedVer =
+        versions.find((v) => v.version_id === paper.version_id) || versions[0];
+
       const li = document.createElement("li");
       li.className = "paper-card";
 
@@ -68,11 +86,30 @@
       arxivPill.textContent = `arXiv:${paper.arxiv_id}`;
       metaRow.appendChild(arxivPill);
 
-      const badge = reviewBadge(paper);
+      const verPill = document.createElement("span");
+      verPill.className = "version-pill";
+      metaRow.appendChild(verPill);
+
       const badgeEl = document.createElement("span");
-      badgeEl.className = `review-badge ${badge.cls}`;
-      badgeEl.textContent = badge.text;
       metaRow.appendChild(badgeEl);
+
+      let verSelect = null;
+      if (versions.length > 1) {
+        verSelect = document.createElement("select");
+        verSelect.className = "version-select";
+        verSelect.setAttribute("aria-label", `${paper.title || paper.paper_id} 버전 선택`);
+        for (const v of versions) {
+          const opt = document.createElement("option");
+          opt.value = v.version_id;
+          opt.textContent = v.label ? `${v.version_id} · ${v.label}` : v.version_id;
+          if (v.version_id === selectedVer.version_id) {
+            opt.selected = true;
+          }
+          verSelect.appendChild(opt);
+        }
+        metaRow.appendChild(verSelect);
+      }
+
       li.appendChild(metaRow);
 
       const title = document.createElement("h3");
@@ -90,47 +127,71 @@
 
       const stats = document.createElement("p");
       stats.className = "paper-card-stats";
-      const unitInfo = paper.unit_count ? `${paper.unit_count}개 학습 단원` : "단원 정보 없음";
-      stats.textContent = `${unitInfo} · 갱신: ${formatDate(paper.updated_at)}`;
       li.appendChild(stats);
 
       const actions = document.createElement("div");
       actions.className = "card-actions";
-      if (paper.readable) {
-        const pid = encodeURIComponent(paper.paper_id);
-        const readLink = document.createElement("a");
-        readLink.className = "action-btn primary";
-        readLink.href = `/papers/${pid}`;
-        readLink.textContent = "읽기";
-        actions.appendChild(readLink);
-
-        const pdfLink = document.createElement("a");
-        pdfLink.className = "action-btn";
-        pdfLink.href = `/api/papers/${pid}/export/pdf`;
-        pdfLink.setAttribute("download", "");
-        pdfLink.textContent = "PDF";
-        actions.appendChild(pdfLink);
-
-        const htmlLink = document.createElement("a");
-        htmlLink.className = "action-btn";
-        htmlLink.href = `/api/papers/${pid}/export/html`;
-        htmlLink.setAttribute("download", "");
-        htmlLink.textContent = "오프라인 HTML";
-        actions.appendChild(htmlLink);
-
-        const mdLink = document.createElement("a");
-        mdLink.className = "action-btn";
-        mdLink.href = `/api/papers/${pid}/export/md`;
-        mdLink.setAttribute("download", "");
-        mdLink.textContent = "MD";
-        actions.appendChild(mdLink);
-      } else {
-        const note = document.createElement("span");
-        note.className = "paper-card-stats";
-        note.textContent = "아직 읽기 가능한 최종 노트가 생성되지 않았습니다.";
-        actions.appendChild(note);
-      }
       li.appendChild(actions);
+
+      function updateCardForVersion(ver) {
+        selectedVer = ver;
+        verPill.textContent = ver.label ? `${ver.version_id} · ${ver.label}` : ver.version_id;
+        const badge = reviewBadge(ver);
+        badgeEl.className = `review-badge ${badge.cls}`;
+        badgeEl.textContent = badge.text;
+
+        const unitInfo = ver.unit_count ? `${ver.unit_count}개 학습 단원` : "단원 정보 없음";
+        stats.textContent = `${unitInfo} · 갱신: ${formatDate(ver.updated_at)}`;
+
+        actions.textContent = "";
+        if (ver.readable) {
+          const pid = encodeURIComponent(paper.paper_id);
+          const vq = `?version=${encodeURIComponent(ver.version_id)}`;
+
+          const readLink = document.createElement("a");
+          readLink.className = "action-btn primary";
+          readLink.href = `/papers/${pid}${vq}`;
+          readLink.textContent = "읽기";
+          actions.appendChild(readLink);
+
+          const pdfLink = document.createElement("a");
+          pdfLink.className = "action-btn";
+          pdfLink.href = `/api/papers/${pid}/export/pdf${vq}`;
+          pdfLink.setAttribute("download", "");
+          pdfLink.textContent = "PDF";
+          actions.appendChild(pdfLink);
+
+          const htmlLink = document.createElement("a");
+          htmlLink.className = "action-btn";
+          htmlLink.href = `/api/papers/${pid}/export/html${vq}`;
+          htmlLink.setAttribute("download", "");
+          htmlLink.textContent = "오프라인 HTML";
+          actions.appendChild(htmlLink);
+
+          const mdLink = document.createElement("a");
+          mdLink.className = "action-btn";
+          mdLink.href = `/api/papers/${pid}/export/md${vq}`;
+          mdLink.setAttribute("download", "");
+          mdLink.textContent = "MD";
+          actions.appendChild(mdLink);
+        } else {
+          const note = document.createElement("span");
+          note.className = "paper-card-stats";
+          note.textContent = "아직 읽기 가능한 최종 노트가 생성되지 않았습니다.";
+          actions.appendChild(note);
+        }
+      }
+
+      if (verSelect) {
+        verSelect.addEventListener("change", () => {
+          const chosen = versions.find((v) => v.version_id === verSelect.value);
+          if (chosen) {
+            updateCardForVersion(chosen);
+          }
+        });
+      }
+
+      updateCardForVersion(selectedVer);
       listEl.appendChild(li);
     }
   }

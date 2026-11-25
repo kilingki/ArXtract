@@ -9,7 +9,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from arxtract.config import AppConfig
-from arxtract.llm import LLMClient, LLMProtocolError, LLMValidationError
+from arxtract.llm import LLMClient, LLMProtocolError, LLMValidationError, complete_with_retry
 from arxtract.prompts import PROMPT_VERSIONS, build_write_messages
 from arxtract.schemas import (
     ContentPlan,
@@ -289,22 +289,27 @@ def run_write(
             writing_context=context.model_dump(mode="json"),
             output_language=config.output_language,
         )
-        response = llm.complete(
+        _, (markdown, meta) = complete_with_retry(
+            llm,
             messages,
+            lambda resp, u=unit: parse_draft_output(
+                resp.content,
+                unit_id=u.unit_id,
+                required_primary_ukus=set(u.primary_uku_ids),
+                all_valid_ukus=all_valid_ukus,
+                valid_locs=valid_locs,
+                valid_eqs=valid_eqs,
+                valid_figs=valid_figs,
+                valid_tbls=valid_tbls,
+            ),
+            config=config,
             json_mode=False,
             stage="write",
             label=unit.unit_id,
             prompt_version=PROMPT_VERSIONS["write"],
-        )
-        markdown, meta = parse_draft_output(
-            response.content,
-            unit_id=unit.unit_id,
-            required_primary_ukus=set(unit.primary_uku_ids),
-            all_valid_ukus=all_valid_ukus,
-            valid_locs=valid_locs,
-            valid_eqs=valid_eqs,
-            valid_figs=valid_figs,
-            valid_tbls=valid_tbls,
+            allow_cjk_source=" ".join(
+                [paper.title, *(p["text"] for p in materials["supporting_paragraphs"])]
+            ),
         )
 
         draft = DraftUnit(

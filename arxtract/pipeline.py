@@ -16,7 +16,7 @@ from arxtract.stages.integrate import run_integrate
 from arxtract.stages.plan import run_plan
 from arxtract.stages.review import run_review
 from arxtract.stages.write import run_write
-from arxtract.storage import STAGE_ORDER, PaperStore, compute_hash, utc_now_iso
+from arxtract.storage import DEFAULT_VERSION_ID, STAGE_ORDER, PaperStore, compute_hash, utc_now_iso
 
 
 class StageExecutionError(RuntimeError):
@@ -105,6 +105,9 @@ class ArXtractPipeline:
         to_stage: str | None = None,
         force: bool = False,
         html_file: Path | None = None,
+        version_id: str | None = None,
+        fork_from: str | None = None,
+        label: str | None = None,
     ) -> PaperManifest:
         """Run the pipeline (or a stage slice) for an arXiv paper."""
         if from_stage is not None and from_stage not in STAGE_ORDER:
@@ -121,8 +124,18 @@ class ArXtractPipeline:
             raise FileNotFoundError(f"Local HTML file not found: {html_file}")
 
         arxiv_id, paper_id, html_url = parse_arxiv_url(arxiv_url_or_id)
-        store = PaperStore(self.config.data_dir, paper_id)
-        manifest = store.load_or_init_manifest(html_url)
+        if PaperStore.has_legacy_flat_layout(self.config.data_dir, paper_id):
+            PaperStore.migrate_legacy_paper(self.config.data_dir, paper_id)
+
+        if fork_from is not None:
+            target_version = version_id or PaperStore.next_version_id(self.config.data_dir, paper_id)
+            source_store = PaperStore(self.config.data_dir, paper_id, version_id=fork_from)
+            store = PaperStore(self.config.data_dir, paper_id, version_id=target_version)
+            manifest = store.fork_from(source_store, label=label)
+        else:
+            target_version = version_id or DEFAULT_VERSION_ID
+            store = PaperStore(self.config.data_dir, paper_id, version_id=target_version)
+            manifest = store.load_or_init_manifest(html_url, label=label)
 
         owns_llm = self._injected_llm is None
         llm: LLMClient = (
@@ -167,6 +180,8 @@ class ArXtractPipeline:
                     continue
 
                 upstream_ran = True
+                if force and idx == start_idx and stage_name in {"extract", "integrate"}:
+                    store.clear_stage_cache(stage_name)
                 store.invalidate_downstream(
                     manifest,
                     stage_name,
@@ -271,14 +286,14 @@ class ArXtractPipeline:
 
         if stage_name == "extract":
             paper = store.load_structured_paper()
-            extracted = run_extract(paper, llm, self.config)
+            extracted = run_extract(paper, llm, self.config, store=store)
             out_path = store.save_extracted(extracted)
             return compute_hash(extracted.model_dump(mode="json")), [store.rel_path(out_path)]
 
         if stage_name == "integrate":
             paper = store.load_structured_paper()
             extracted = store.load_extracted()
-            unified = run_integrate(paper, extracted, llm, self.config)
+            unified = run_integrate(paper, extracted, llm, self.config, store=store)
             out_path = store.save_unified(unified)
             return compute_hash(unified.model_dump(mode="json")), [store.rel_path(out_path)]
 

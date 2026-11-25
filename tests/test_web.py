@@ -340,6 +340,76 @@ class TestWebPWA(unittest.TestCase):
         self.assertEqual(args.port, 8110)
         self.assertIsNone(args.data_dir)
 
+    def test_multi_version_listing_reader_export_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            v1 = _seed_sample_paper(data_dir, "2401.00001", with_final=True)
+            m1 = v1.load_manifest()
+            m1.label = "baseline"
+            v1.manifest_path.write_text(m1.model_dump_json(indent=2), encoding="utf-8")
+
+            v2 = PaperStore(data_dir, "2401.00001", version_id="v2")
+            v2.fork_from(v1, label="P0 review-v3")
+            v2.save_final_markdown(v1.load_final_markdown() + "\n## 추가 단원\n\nv2 전용 본문 [S1.p1].\n")
+            v2.save_review_report(
+                ReviewReport(
+                    paper_id="2401.00001",
+                    status="passed",
+                    deterministic_checks=DeterministicCheckResult(),
+                )
+            )
+
+            fetcher = _FakeAssetFetcher(
+                {"https://arxiv.org/html/2401.00001/fig1.png": (b"\x89PNG\r\n\x1a\npng", "image/png")}
+            )
+            renderer = _FakePdfRenderer()
+            client = TestClient(
+                create_app(
+                    data_dir,
+                    frontend_dir=DEFAULT_FRONTEND_DIR,
+                    asset_fetcher=fetcher,
+                    pdf_renderer=renderer,
+                )
+            )
+
+            r_list = client.get("/api/papers")
+            self.assertEqual(r_list.status_code, 200)
+            papers = r_list.json()["papers"]
+            self.assertEqual(len(papers), 1)
+            entry = papers[0]
+            self.assertEqual(entry["version_id"], "v2")
+            self.assertEqual(entry["version_count"], 2)
+            self.assertEqual({v["version_id"] for v in entry["versions"]}, {"v1", "v2"})
+
+            # Default reader resolves latest (v2); explicit ?version=v1 loads v1.
+            r_v2 = client.get("/papers/2401.00001")
+            self.assertEqual(r_v2.status_code, 200)
+            self.assertIn("v2 전용 본문", r_v2.text)
+            self.assertIn('id="version-switcher"', r_v2.text)
+
+            r_v1 = client.get("/papers/2401.00001?version=v1")
+            self.assertEqual(r_v1.status_code, 200)
+            self.assertNotIn("v2 전용 본문", r_v1.text)
+
+            # Detail & source endpoints support ?version and reject unsafe/missing versions.
+            self.assertEqual(client.get("/api/papers/2401.00001?version=v1").json()["version_id"], "v1")
+            self.assertEqual(
+                client.get("/api/papers/2401.00001/source/S1.p1?version=v1").json()["kind"],
+                "paragraph",
+            )
+            self.assertEqual(client.get("/api/papers/2401.00001?version=v99").status_code, 404)
+            self.assertEqual(client.get("/api/papers/2401.00001?version=../bad").status_code, 400)
+
+            # Separate PDF caches per version while sharing figure assets.
+            r_pdf_v1 = client.get("/api/papers/2401.00001/export/pdf?version=v1")
+            r_pdf_v2 = client.get("/api/papers/2401.00001/export/pdf?version=v2")
+            self.assertEqual(r_pdf_v1.status_code, 200)
+            self.assertEqual(r_pdf_v2.status_code, 200)
+            self.assertEqual(len(renderer.calls), 2)
+            self.assertIn("2401.00001-v1", r_pdf_v1.headers["content-disposition"])
+            self.assertIn("2401.00001-v2", r_pdf_v2.headers["content-disposition"])
+            self.assertEqual(len(fetcher.calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

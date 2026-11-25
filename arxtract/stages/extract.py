@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import ValidationError
 
 from arxtract.config import AppConfig
-from arxtract.llm import LLMClient, LLMValidationError, parse_json_response
-from arxtract.prompts import PROMPT_VERSIONS, build_extract_messages
+from arxtract.llm import LLMClient, LLMValidationError, complete_with_retry, parse_json_response
+from arxtract.prompts import EXTRACT_JSON_SCHEMA, PROMPT_VERSIONS, build_extract_messages
 from arxtract.schemas import (
     ExtractedKnowledge,
     ExtractedKnowledgeUnit,
@@ -16,6 +17,7 @@ from arxtract.schemas import (
     Section,
     StructuredPaper,
 )
+from arxtract.storage import PaperStore, compute_hash
 
 
 @dataclass(frozen=True)
@@ -177,7 +179,74 @@ def build_extraction_chunks(paper: StructuredPaper, chunk_max_chars: int) -> lis
     return chunks
 
 
-def run_extract(paper: StructuredPaper, llm: LLMClient, config: AppConfig) -> ExtractedKnowledge:
+def _validate_chunk_units(
+    raw_parsed: dict[str, Any],
+    *,
+    chunk: ExtractionChunk,
+    valid_eq_ids: set[str],
+    valid_fig_ids: set[str],
+    valid_tbl_ids: set[str],
+) -> list[dict[str, Any]]:
+    raw_units = raw_parsed.get("units")
+    if not isinstance(raw_units, list):
+        raise LLMValidationError(
+            f"Stage 1 chunk {chunk.chunk_id!r} response missing 'units' list"
+        )
+
+    chunk_valid_locs = (
+        set(chunk.allowed_locs)
+        | set(chunk.allowed_equations)
+        | set(chunk.allowed_figures)
+        | set(chunk.allowed_tables)
+    )
+    validated: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_units, start=1):
+        if not isinstance(item, dict):
+            raise LLMValidationError(
+                f"Stage 1 chunk {chunk.chunk_id!r} unit must be a JSON object, got {type(item).__name__}"
+            )
+        candidate = dict(item)
+        candidate["eku_id"] = f"EKU-{idx:04d}"
+        candidate["chunk_id"] = chunk.chunk_id
+        candidate["section_id"] = chunk.section_id
+        try:
+            unit = ExtractedKnowledgeUnit.model_validate(candidate)
+        except ValidationError as exc:
+            raise LLMValidationError(
+                f"Stage 1 unit validation failed in chunk {chunk.chunk_id!r}: {exc}"
+            ) from exc
+
+        bad_locs = [loc for loc in unit.source_locs if loc not in chunk_valid_locs]
+        if bad_locs:
+            raise LLMValidationError(
+                f"Stage 1 unit in chunk {chunk.chunk_id!r} cited out-of-chunk or unknown source_locs: {bad_locs}"
+            )
+        bad_eqs = [eq for eq in unit.equations if eq not in valid_eq_ids]
+        if bad_eqs:
+            raise LLMValidationError(
+                f"Stage 1 unit in chunk {chunk.chunk_id!r} cited unknown equations: {bad_eqs}"
+            )
+        bad_figs = [fig for fig in unit.figures if fig not in valid_fig_ids]
+        if bad_figs:
+            raise LLMValidationError(
+                f"Stage 1 unit in chunk {chunk.chunk_id!r} cited unknown figures: {bad_figs}"
+            )
+        bad_tbls = [tbl for tbl in unit.tables if tbl not in valid_tbl_ids]
+        if bad_tbls:
+            raise LLMValidationError(
+                f"Stage 1 unit in chunk {chunk.chunk_id!r} cited unknown tables: {bad_tbls}"
+            )
+        validated.append(unit.model_dump(mode="json"))
+    return validated
+
+
+def run_extract(
+    paper: StructuredPaper,
+    llm: LLMClient,
+    config: AppConfig,
+    *,
+    store: PaperStore | None = None,
+) -> ExtractedKnowledge:
     """Execute Stage 1 (Knowledge Extraction) across all source chunks."""
     chunks = build_extraction_chunks(paper, config.chunk_max_chars)
     if not chunks:
@@ -186,76 +255,80 @@ def run_extract(paper: StructuredPaper, llm: LLMClient, config: AppConfig) -> Ex
     valid_eq_ids = set(paper.equation_by_id())
     valid_fig_ids = set(paper.figure_by_id())
     valid_tbl_ids = set(paper.table_by_id())
+    use_cache = store is not None and config.enable_stage_cache
+    model_fp = config.model_fingerprint()
 
     units: list[ExtractedKnowledgeUnit] = []
     counter = 0
 
     for chunk in chunks:
-        messages = build_extract_messages(
-            paper_title=paper.title,
-            chunk_id=chunk.chunk_id,
-            section_id=chunk.section_id,
-            section_path=chunk.section_path,
-            chunk_body=chunk.body,
-            allowed_locs=chunk.allowed_locs,
-            allowed_equations=chunk.allowed_equations,
-            allowed_figures=chunk.allowed_figures,
-            allowed_tables=chunk.allowed_tables,
-            output_language=config.output_language,
+        cache_key = compute_hash(
+            "extract",
+            PROMPT_VERSIONS["extract"],
+            model_fp,
+            chunk.chunk_id,
+            chunk.section_id,
+            chunk.body,
+            chunk.allowed_locs,
+            chunk.allowed_equations,
+            chunk.allowed_figures,
+            chunk.allowed_tables,
         )
-        response = llm.complete(
-            messages,
-            json_mode=True,
-            stage="extract",
-            label=chunk.chunk_id,
-            prompt_version=PROMPT_VERSIONS["extract"],
-        )
-        parsed = parse_json_response(response.content)
-        raw_units = parsed.get("units")
-        if not isinstance(raw_units, list):
-            raise LLMValidationError(
-                f"Stage 1 chunk {chunk.chunk_id!r} response missing 'units' list"
+        validated_dicts: list[dict[str, Any]] | None = None
+        if use_cache and store is not None:
+            cached = store.load_stage_cache("extract", cache_key)
+            if cached is not None:
+                try:
+                    validated_dicts = _validate_chunk_units(
+                        cached,
+                        chunk=chunk,
+                        valid_eq_ids=valid_eq_ids,
+                        valid_fig_ids=valid_fig_ids,
+                        valid_tbl_ids=valid_tbl_ids,
+                    )
+                except LLMValidationError:
+                    validated_dicts = None
+
+        if validated_dicts is None:
+            messages = build_extract_messages(
+                paper_title=paper.title,
+                chunk_id=chunk.chunk_id,
+                section_id=chunk.section_id,
+                section_path=chunk.section_path,
+                chunk_body=chunk.body,
+                allowed_locs=chunk.allowed_locs,
+                allowed_equations=chunk.allowed_equations,
+                allowed_figures=chunk.allowed_figures,
+                allowed_tables=chunk.allowed_tables,
+                output_language=config.output_language,
             )
+            _, validated_dicts = complete_with_retry(
+                llm,
+                messages,
+                lambda resp, c=chunk: _validate_chunk_units(
+                    parse_json_response(resp.content),
+                    chunk=c,
+                    valid_eq_ids=valid_eq_ids,
+                    valid_fig_ids=valid_fig_ids,
+                    valid_tbl_ids=valid_tbl_ids,
+                ),
+                config=config,
+                json_mode=True,
+                json_schema=EXTRACT_JSON_SCHEMA,
+                schema_name="extract_units",
+                stage="extract",
+                label=chunk.chunk_id,
+                prompt_version=PROMPT_VERSIONS["extract"],
+                allow_cjk_source=chunk.body,
+            )
+            if use_cache and store is not None:
+                store.save_stage_cache("extract", cache_key, {"units": validated_dicts})
 
-        chunk_valid_locs = set(chunk.allowed_locs) | set(chunk.allowed_equations) | set(chunk.allowed_figures) | set(chunk.allowed_tables)
-        for item in raw_units:
-            if not isinstance(item, dict):
-                raise LLMValidationError(
-                    f"Stage 1 chunk {chunk.chunk_id!r} unit must be a JSON object, got {type(item).__name__}"
-                )
+        for item in validated_dicts:
             counter += 1
-            candidate = dict(item)
-            candidate["eku_id"] = f"EKU-{counter:04d}"
-            candidate["chunk_id"] = chunk.chunk_id
-            candidate["section_id"] = chunk.section_id
-            try:
-                unit = ExtractedKnowledgeUnit.model_validate(candidate)
-            except ValidationError as exc:
-                raise LLMValidationError(
-                    f"Stage 1 unit validation failed in chunk {chunk.chunk_id!r}: {exc}"
-                ) from exc
-
-            bad_locs = [loc for loc in unit.source_locs if loc not in chunk_valid_locs]
-            if bad_locs:
-                raise LLMValidationError(
-                    f"Stage 1 unit {unit.eku_id} in chunk {chunk.chunk_id!r} cited out-of-chunk or unknown source_locs: {bad_locs}"
-                )
-            bad_eqs = [eq for eq in unit.equations if eq not in valid_eq_ids]
-            if bad_eqs:
-                raise LLMValidationError(
-                    f"Stage 1 unit {unit.eku_id} cited unknown equations: {bad_eqs}"
-                )
-            bad_figs = [fig for fig in unit.figures if fig not in valid_fig_ids]
-            if bad_figs:
-                raise LLMValidationError(
-                    f"Stage 1 unit {unit.eku_id} cited unknown figures: {bad_figs}"
-                )
-            bad_tbls = [tbl for tbl in unit.tables if tbl not in valid_tbl_ids]
-            if bad_tbls:
-                raise LLMValidationError(
-                    f"Stage 1 unit {unit.eku_id} cited unknown tables: {bad_tbls}"
-                )
-            units.append(unit)
+            unit_data = dict(item)
+            unit_data["eku_id"] = f"EKU-{counter:04d}"
+            units.append(ExtractedKnowledgeUnit.model_validate(unit_data))
 
     if not units:
         raise LLMValidationError(f"Stage 1 produced zero knowledge units for paper {paper.paper_id}")

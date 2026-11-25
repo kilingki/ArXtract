@@ -6,7 +6,7 @@
 
 - **분할 추출 → 전역 통합 → 학습 최적화 집필**: 논문 절 단위로 지식을 누락 없이 추출한 뒤, 여러 절에 흩어진 동일/보완 정보를 통합하고 학습에 적합한 순서로 재구성한다.
 - **원문 추적성(Provenance)**: 모든 Knowledge Unit과 최종 학습 노트의 설명은 `StructuredPaper`의 위치 식별자(`loc_id`)와 연결된다.
-- **최소한의 파일 기반 구조**: 별도 DB나 Agent Framework 없이 `data/papers/<paper_id>/` 아래 단계별 JSON/Markdown 산출물을 저장하고 무효화·재실행을 관리한다.
+- **최소한의 파일 기반 구조**: 별도 DB나 Agent Framework 없이 `data/papers/<paper_id>/versions/<version_id>/` 아래 단계별 JSON/Markdown 산출물을 저장하고 무효화·재실행 및 논문별 다중 버전 분기를 관리한다. (`assets/`는 논문 단위로 공유)
 - **초기 제외 범위**: PDF Fallback, DB, 인증, 복수 논문 비교, 자동 이미지 생성은 포함하지 않는다.
 
 ## 파이프라인 단계
@@ -65,9 +65,13 @@ uv run --locked arxtract run https://arxiv.org/html/1706.03762
 # 특정 단계부터 재실행
 uv run --locked arxtract run 1706.03762 --from-stage plan --force
 
+# 기존 버전(v1)에서 새 버전(v2)으로 분기해 특정 단계만 재실행 및 비교
+uv run --locked arxtract run 1706.03762 --version v2 --fork-from v1 --label "P0 review-v3" --from-stage review --force
+uv run --locked arxtract versions 1706.03762
+
 # 상태 및 산출물 확인
-uv run --locked arxtract status 1706.03762
-uv run --locked arxtract inspect 1706.03762 --stage review
+uv run --locked arxtract status 1706.03762 --version v2
+uv run --locked arxtract inspect 1706.03762 --version v2 --stage review
 
 # 로컬 웹 리더 및 PWA 서버 실행 (기본 127.0.0.1:8110)
 # 서버 측 PDF 생성을 쓰려면 최초 1회 Chromium 설치 필요: uv run --locked playwright install chromium
