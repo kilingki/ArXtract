@@ -155,7 +155,10 @@ class OpenAICompatibleLLMClient:
             max_keepalive_connections=max(4, config.llm_concurrency),
         )
         self._client = http_client or httpx.Client(
-            timeout=httpx.Timeout(config.llm_timeout_sec),
+            timeout=httpx.Timeout(
+                config.llm_timeout_sec,
+                connect=min(10.0, config.llm_timeout_sec),
+            ),
             limits=limits,
         )
         self._records: list[LLMCallRecord] = []

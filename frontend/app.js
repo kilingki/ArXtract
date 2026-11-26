@@ -13,6 +13,7 @@
   const feedbackEl = document.getElementById("analyze-feedback");
   const jobsSection = document.getElementById("jobs-section");
   const jobsCountEl = document.getElementById("jobs-active-count");
+  const jobsClearBtn = document.getElementById("jobs-clear-btn");
   const jobsListEl = document.getElementById("jobs-list");
 
   const STAGE_LABELS = [
@@ -46,15 +47,28 @@
 
   function renderJobs() {
     if (!jobsSection || !jobsListEl) return;
-    if (!allJobs.length) {
+    const activeOrCompletedKeys = new Set(
+      allJobs
+        .filter((j) => j.status === "queued" || j.status === "running" || j.status === "completed")
+        .map((j) => `${j.paper_id}:${j.version_id}`)
+    );
+    const visibleJobs = allJobs.filter(
+      (j) =>
+        !(
+          (j.status === "failed" || j.status === "cancelled") &&
+          activeOrCompletedKeys.has(`${j.paper_id}:${j.version_id}`)
+        )
+    );
+    if (!visibleJobs.length) {
       jobsSection.hidden = true;
       jobsListEl.textContent = "";
       if (jobsCountEl) jobsCountEl.hidden = true;
+      if (jobsClearBtn) jobsClearBtn.hidden = true;
       return;
     }
 
     jobsSection.hidden = false;
-    const activeCount = allJobs.filter((j) => j.status === "queued" || j.status === "running").length;
+    const activeCount = visibleJobs.filter((j) => j.status === "queued" || j.status === "running").length;
     if (jobsCountEl) {
       if (activeCount > 0) {
         jobsCountEl.hidden = false;
@@ -63,9 +77,17 @@
         jobsCountEl.hidden = true;
       }
     }
+    if (jobsClearBtn) {
+      jobsClearBtn.hidden = !visibleJobs.some(
+        (j) => j.status !== "queued" && j.status !== "running"
+      );
+    }
 
+    const activePaperIds = new Set(
+      visibleJobs.filter((j) => j.status === "queued" || j.status === "running").map((j) => j.paper_id)
+    );
     jobsListEl.textContent = "";
-    for (const job of allJobs) {
+    for (const job of visibleJobs) {
       const li = document.createElement("li");
       li.className = "job-card";
 
@@ -122,14 +144,35 @@
         cancelBtn.textContent = "대기 취소";
         cancelBtn.addEventListener("click", () => cancelJob(job.job_id, cancelBtn));
         actions.appendChild(cancelBtn);
-      } else if (job.status === "completed" && job.readable) {
-        const pid = encodeURIComponent(job.paper_id);
-        const vq = `?version=${encodeURIComponent(job.version_id)}`;
-        const readLink = document.createElement("a");
-        readLink.className = "action-btn primary";
-        readLink.href = `/papers/${pid}${vq}`;
-        readLink.textContent = "읽기";
-        actions.appendChild(readLink);
+      } else if (job.status === "failed" || job.status === "cancelled") {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "primary";
+        retryBtn.textContent = "다시 시도";
+        retryBtn.disabled = activePaperIds.has(job.paper_id);
+        retryBtn.addEventListener("click", () => retryJob(job.job_id, retryBtn));
+        actions.appendChild(retryBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.textContent = "삭제";
+        delBtn.addEventListener("click", () => deleteJob(job.job_id, delBtn));
+        actions.appendChild(delBtn);
+      } else if (job.status === "completed") {
+        if (job.readable) {
+          const pid = encodeURIComponent(job.paper_id);
+          const vq = `?version=${encodeURIComponent(job.version_id)}`;
+          const readLink = document.createElement("a");
+          readLink.className = "action-btn primary";
+          readLink.href = `/papers/${pid}${vq}`;
+          readLink.textContent = "읽기";
+          actions.appendChild(readLink);
+        }
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.textContent = "닫기";
+        closeBtn.addEventListener("click", () => deleteJob(job.job_id, closeBtn));
+        actions.appendChild(closeBtn);
       }
       if (actions.childElementCount > 0) {
         li.appendChild(actions);
@@ -192,6 +235,81 @@
     } catch (err) {
       setFeedback(`취소 요청 실패 (${err.message}).`, "error");
     } finally {
+      await loadJobs();
+    }
+  }
+
+  async function retryJob(jobId, btnEl) {
+    if (btnEl) btnEl.disabled = true;
+    setFeedback("재시도 작업을 등록하는 중...", "");
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+        method: "POST",
+        cache: "no-store",
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 202 && body.job) {
+        const j = body.job;
+        setFeedback(
+          `재시도 작업을 큐에 등록했습니다 (arXiv:${j.arxiv_id} · ${j.version_id}).`,
+          "ok"
+        );
+      } else if (res.status === 409) {
+        setFeedback(
+          body.detail === "duplicate_active_job"
+            ? "이미 대기 중이거나 실행 중인 작업이 있습니다."
+            : "현재 상태에서는 다시 시도할 수 없습니다.",
+          "error"
+        );
+      } else {
+        setFeedback(body.detail || `다시 시도하지 못했습니다 (HTTP ${res.status}).`, "error");
+      }
+    } catch (err) {
+      setFeedback(`재시도 요청 실패 (${err.message}).`, "error");
+    } finally {
+      await loadJobs();
+    }
+  }
+
+  async function deleteJob(jobId, btnEl) {
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        method: "DELETE",
+        cache: "no-store",
+      });
+      if (res.status === 405) {
+        setFeedback("삭제 기능을 쓰려면 진행 중인 작업 완료 후 서버를 재시작해 주세요.", "error");
+      } else if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setFeedback(body.detail || `삭제하지 못했습니다 (HTTP ${res.status}).`, "error");
+      } else {
+        setFeedback("작업 기록을 정리했습니다.", "ok");
+      }
+    } catch (err) {
+      setFeedback(`삭제 요청 실패 (${err.message}).`, "error");
+    } finally {
+      await loadJobs();
+    }
+  }
+
+  async function clearFinishedJobs() {
+    if (!jobsClearBtn) return;
+    jobsClearBtn.disabled = true;
+    try {
+      const res = await fetch("/api/jobs/clear", { method: "POST", cache: "no-store" });
+      if (res.status === 404 || res.status === 405) {
+        setFeedback("정리 기능을 쓰려면 진행 중인 작업 완료 후 서버를 재시작해 주세요.", "error");
+      } else if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setFeedback(body.detail || `정리하지 못했습니다 (HTTP ${res.status}).`, "error");
+      } else {
+        setFeedback("완료·실패한 작업 기록을 비웠습니다.", "ok");
+      }
+    } catch (err) {
+      setFeedback(`정리 요청 실패 (${err.message}).`, "error");
+    } finally {
+      jobsClearBtn.disabled = false;
       await loadJobs();
     }
   }
@@ -454,6 +572,9 @@
 
   if (analyzeForm) {
     analyzeForm.addEventListener("submit", submitJob);
+  }
+  if (jobsClearBtn) {
+    jobsClearBtn.addEventListener("click", clearFinishedJobs);
   }
   filterEl.addEventListener("input", render);
   refreshBtn.addEventListener("click", () => {

@@ -634,6 +634,175 @@ class TestWebPWA(unittest.TestCase):
                 self.assertEqual(cur["status"], "completed")
                 self.assertEqual(PaperStore.list_versions(data_dir, "2401.00002"), ["v1", "v2"])
 
+    def test_job_queue_retry_failed_and_cancelled_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            started_hold = threading.Event()
+            release_hold = threading.Event()
+            attempt_counts: dict[str, int] = {}
+
+            def runner(job, cfg):
+                attempt_counts[job.paper_id] = attempt_counts.get(job.paper_id, 0) + 1
+                if job.paper_id == "2401.00001" and attempt_counts["2401.00001"] == 1:
+                    raise RuntimeError("transient connection timeout")
+                if job.paper_id == "2401.00003":
+                    started_hold.set()
+                    self.assertTrue(release_hold.wait(timeout=5.0))
+                store = _seed_sample_paper(cfg.data_dir, job.paper_id, with_final=True)
+                return store.load_manifest()
+
+            app = create_app(data_dir, frontend_dir=DEFAULT_FRONTEND_DIR, pipeline_runner=runner)
+            with TestClient(app) as client:
+                j_fail = client.post(
+                    "/api/jobs",
+                    json={"arxiv_url": "2401.00001", "label": "exp-a", "force": True},
+                ).json()["job"]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if client.get(f"/api/jobs/{j_fail['job_id']}").json()["job"]["status"] == "failed":
+                        break
+                    time.sleep(0.05)
+
+                # Retry failed job: preserves version/label, resets force=False, and completes.
+                r_retry = client.post(f"/api/jobs/{j_fail['job_id']}/retry")
+                self.assertEqual(r_retry.status_code, 202)
+                self.assertEqual(r_retry.headers["cache-control"], "no-store")
+                retried = r_retry.json()["job"]
+                self.assertEqual(retried["version_id"], j_fail["version_id"])
+                self.assertEqual(retried["label"], "exp-a")
+                self.assertFalse(retried["force"])
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if client.get(f"/api/jobs/{retried['job_id']}").json()["job"]["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    client.get(f"/api/jobs/{retried['job_id']}").json()["job"]["status"],
+                    "completed",
+                )
+
+                # Completed jobs cannot be retried.
+                r_bad = client.post(f"/api/jobs/{retried['job_id']}/retry")
+                self.assertEqual(r_bad.status_code, 409)
+                self.assertEqual(r_bad.json()["detail"], "job_not_retryable")
+
+                # Duplicate active job guard blocks retrying while same paper is active.
+                j_hold = client.post("/api/jobs", json={"arxiv_url": "2401.00003"}).json()["job"]
+                self.assertTrue(started_hold.wait(timeout=5.0))
+                j_cancel = client.post("/api/jobs", json={"arxiv_url": "2401.00002"}).json()["job"]
+                self.assertEqual(
+                    client.post(f"/api/jobs/{j_cancel['job_id']}/cancel").status_code,
+                    200,
+                )
+
+                # Cancelled job can be retried; while j_hold is running it stays queued.
+                # Another cancelled version for the same paper hits 409 duplicate_active_job on retry.
+                j_cancel_v2 = client.post(
+                    "/api/jobs",
+                    json={"arxiv_url": "2401.00002", "version_id": "v2"},
+                ).json()["job"]
+                self.assertEqual(
+                    client.post(f"/api/jobs/{j_cancel_v2['job_id']}/cancel").status_code,
+                    200,
+                )
+                r_retry_c = client.post(f"/api/jobs/{j_cancel['job_id']}/retry")
+                self.assertEqual(r_retry_c.status_code, 202)
+                retried_c = r_retry_c.json()["job"]
+                self.assertEqual(client.get(f"/api/jobs/{j_cancel['job_id']}").status_code, 404)
+                r_dup = client.post(f"/api/jobs/{j_cancel_v2['job_id']}/retry")
+                self.assertEqual(r_dup.status_code, 409)
+                self.assertEqual(r_dup.json()["detail"], "duplicate_active_job")
+                self.assertEqual(r_dup.json()["active_job_id"], retried_c["job_id"])
+
+                release_hold.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if client.get(f"/api/jobs/{retried_c['job_id']}").json()["job"]["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(
+                    client.get(f"/api/jobs/{retried_c['job_id']}").json()["job"]["status"],
+                    "completed",
+                )
+
+    def test_job_queue_delete_clear_supersede_and_static_nocache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            started_hold = threading.Event()
+            release_hold = threading.Event()
+            attempts: dict[str, int] = {}
+
+            def runner(job, cfg):
+                attempts[job.paper_id] = attempts.get(job.paper_id, 0) + 1
+                if job.paper_id == "2401.00001" and attempts["2401.00001"] == 1:
+                    raise RuntimeError("boom first try")
+                if job.paper_id == "2401.00003":
+                    started_hold.set()
+                    self.assertTrue(release_hold.wait(timeout=5.0))
+                store = _seed_sample_paper(cfg.data_dir, job.paper_id, with_final=True)
+                return store.load_manifest()
+
+            app = create_app(data_dir, frontend_dir=DEFAULT_FRONTEND_DIR, pipeline_runner=runner)
+            with TestClient(app) as client:
+                r_index = client.get("/")
+                self.assertEqual(r_index.status_code, 200)
+                self.assertEqual(r_index.headers.get("cache-control"), "no-cache")
+                self.assertIn("/static/app.js?v=2", r_index.text)
+                self.assertEqual(client.get("/static/app.js").headers.get("cache-control"), "no-cache")
+                self.assertNotEqual(
+                    client.get("/static/vendor/katex/katex.min.css").headers.get("cache-control"),
+                    "no-cache",
+                )
+
+                # Fail 2401.00001 once, then retry -> old failed job is superseded automatically.
+                j_fail = client.post("/api/jobs", json={"arxiv_url": "2401.00001"}).json()["job"]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if client.get(f"/api/jobs/{j_fail['job_id']}").json()["job"]["status"] == "failed":
+                        break
+                    time.sleep(0.05)
+
+                j_retry = client.post(f"/api/jobs/{j_fail['job_id']}/retry").json()["job"]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if client.get(f"/api/jobs/{j_retry['job_id']}").json()["job"]["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                job_ids = [j["job_id"] for j in client.get("/api/jobs").json()["jobs"]]
+                self.assertNotIn(j_fail["job_id"], job_ids)
+                self.assertIn(j_retry["job_id"], job_ids)
+
+                # Hold 2401.00003 running, queue 2401.00002 -> cancel -> delete terminal jobs.
+                j_run = client.post("/api/jobs", json={"arxiv_url": "2401.00003"}).json()["job"]
+                self.assertTrue(started_hold.wait(timeout=5.0))
+                j_cancel = client.post("/api/jobs", json={"arxiv_url": "2401.00002"}).json()["job"]
+                self.assertEqual(client.post(f"/api/jobs/{j_cancel['job_id']}/cancel").status_code, 200)
+
+                # Active job deletion is rejected with 409 job_active; unknown ID is 404.
+                r_del_active = client.delete(f"/api/jobs/{j_run['job_id']}")
+                self.assertEqual(r_del_active.status_code, 409)
+                self.assertEqual(r_del_active.json()["detail"], "job_active")
+                self.assertEqual(client.delete("/api/jobs/nonexistent").status_code, 404)
+
+                # Deleting cancelled job removes it cleanly.
+                self.assertEqual(client.delete(f"/api/jobs/{j_cancel['job_id']}").status_code, 200)
+                self.assertEqual(client.get(f"/api/jobs/{j_cancel['job_id']}").status_code, 404)
+
+                # Clear removes remaining finished jobs (j_retry) while keeping active j_run.
+                r_clear = client.post("/api/jobs/clear")
+                self.assertEqual(r_clear.status_code, 200)
+                self.assertEqual(r_clear.json()["cleared"], 1)
+                remaining_ids = [j["job_id"] for j in client.get("/api/jobs").json()["jobs"]]
+                self.assertEqual(remaining_ids, [j_run["job_id"]])
+
+                release_hold.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if client.get(f"/api/jobs/{j_run['job_id']}").json()["job"]["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

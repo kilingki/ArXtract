@@ -57,7 +57,6 @@ _ERROR_MAP: dict[type[Exception], tuple[int, str]] = {
     AssetNotFoundError: (404, "asset_not_found"),
     JobNotFoundError: (404, "job_not_found"),
     PaperNotReadyError: (409, "paper_not_ready"),
-    JobConflictError: (409, "job_not_cancellable"),
     PdfRendererUnavailableError: (503, "pdf_renderer_unavailable"),
     PdfRenderError: (500, "pdf_render_error"),
 }
@@ -90,6 +89,10 @@ async def _handle_duplicate_job_error(_request: Request, exc: DuplicateJobError)
         status_code=409,
         headers=PRIVATE_HEADERS,
     )
+
+
+async def _handle_job_conflict_error(_request: Request, exc: JobConflictError) -> JSONResponse:
+    return JSONResponse({"detail": exc.code}, status_code=409, headers=PRIVATE_HEADERS)
 
 
 def _safe_title_stem(title: str, paper_id: str) -> str:
@@ -143,6 +146,15 @@ def create_app(
         app.add_exception_handler(exc_type, _handle_domain_error)
     app.add_exception_handler(InvalidJobRequestError, _handle_invalid_job_error)
     app.add_exception_handler(DuplicateJobError, _handle_duplicate_job_error)
+    app.add_exception_handler(JobConflictError, _handle_job_conflict_error)
+
+    @app.middleware("http")
+    async def _static_revalidation_headers(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/static/") and not path.startswith("/static/vendor/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
 
     app.mount("/static", StaticFiles(directory=resolved_frontend), name="static")
 
@@ -152,7 +164,7 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
-        return FileResponse(resolved_frontend / "index.html")
+        return FileResponse(resolved_frontend / "index.html", headers={"Cache-Control": "no-cache"})
 
     @app.get("/manifest.webmanifest", include_in_schema=False)
     def manifest() -> FileResponse:
@@ -178,6 +190,11 @@ def create_app(
         )
         return JSONResponse({"job": job}, status_code=202, headers=PRIVATE_HEADERS)
 
+    @app.post("/api/jobs/clear")
+    async def clear_jobs() -> JSONResponse:
+        cleared = await run_in_threadpool(job_service.clear_finished_jobs)
+        return JSONResponse({"cleared": cleared}, headers=PRIVATE_HEADERS)
+
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str) -> JSONResponse:
         job = await run_in_threadpool(job_service.get_job, job_id)
@@ -187,6 +204,16 @@ def create_app(
     async def cancel_job(job_id: str) -> JSONResponse:
         job = await run_in_threadpool(job_service.cancel_job, job_id)
         return JSONResponse({"job": job}, headers=PRIVATE_HEADERS)
+
+    @app.post("/api/jobs/{job_id}/retry", status_code=202)
+    async def retry_job(job_id: str) -> JSONResponse:
+        job = await run_in_threadpool(job_service.retry_job, job_id)
+        return JSONResponse({"job": job}, status_code=202, headers=PRIVATE_HEADERS)
+
+    @app.delete("/api/jobs/{job_id}")
+    async def delete_job(job_id: str) -> JSONResponse:
+        await run_in_threadpool(job_service.delete_job, job_id)
+        return JSONResponse({"deleted": job_id}, headers=PRIVATE_HEADERS)
 
     @app.get("/api/papers")
     async def list_papers() -> JSONResponse:

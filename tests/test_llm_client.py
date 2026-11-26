@@ -377,6 +377,22 @@ class TestLLMClient(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             run_bounded([1, 2, 3], failing_worker, max_workers=3)
 
+    def test_client_uses_bounded_connect_timeout(self) -> None:
+        cfg = AppConfig()
+        default_client = OpenAICompatibleLLMClient(cfg)
+        try:
+            self.assertEqual(default_client._client.timeout.connect, 10.0)
+            self.assertEqual(default_client._client.timeout.read, cfg.llm_timeout_sec)
+        finally:
+            default_client.close()
+
+        short_client = OpenAICompatibleLLMClient(AppConfig(llm_timeout_sec=5.0))
+        try:
+            self.assertEqual(short_client._client.timeout.connect, 5.0)
+            self.assertEqual(short_client._client.timeout.read, 5.0)
+        finally:
+            short_client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -331,10 +331,24 @@ input[type="search"] {
 
 .jobs-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
   margin-bottom: 0.7rem;
+}
+
+.jobs-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.small-btn {
+  min-height: 2rem;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.8rem;
+  border-radius: 0.45rem;
 }
 
 .jobs-header .section-title {

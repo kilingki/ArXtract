@@ -44,7 +44,11 @@ class JobNotFoundError(KeyError):
 
 
 class JobConflictError(RuntimeError):
-    """Raised when a job state transition is not permitted (e.g., cancelling a running job)."""
+    """Raised when a job state transition is not permitted."""
+
+    def __init__(self, message: str, *, code: str = "job_not_cancellable") -> None:
+        self.code = code
+        super().__init__(message)
 
 
 class JobRecord(BaseModel):
@@ -263,6 +267,15 @@ class JobQueueService:
                 raise DuplicateJobError(paper_id, active_id)
 
             now = utc_now_iso()
+            self._jobs = [
+                existing
+                for existing in self._jobs
+                if not (
+                    existing.paper_id == paper_id
+                    and existing.version_id == target_version
+                    and existing.status in {"failed", "cancelled"}
+                )
+            ]
             job = JobRecord(
                 job_id=_new_job_id(),
                 arxiv_input=cleaned_input,
@@ -308,6 +321,52 @@ class JobQueueService:
                 raise JobNotFoundError(f"Job not found: {validated}")
         return self._enrich(snapshot)
 
+    def retry_job(self, job_id: str) -> dict[str, Any]:
+        """Re-enqueue a failed or cancelled job while preserving version and cached stages."""
+        validated = _validate_job_id(job_id)
+        with self._lock:
+            target = next((job for job in self._jobs if job.job_id == validated), None)
+            if target is None:
+                raise JobNotFoundError(f"Job not found: {validated}")
+            if target.status not in {"failed", "cancelled"}:
+                raise JobConflictError(
+                    f"Cannot retry job {validated} in status {target.status!r}",
+                    code="job_not_retryable",
+                )
+            snapshot = target.model_copy()
+        return self.submit_job(
+            snapshot.arxiv_input,
+            version_id=snapshot.version_id,
+            label=snapshot.label,
+            force=False,
+        )
+
+    def delete_job(self, job_id: str) -> None:
+        """Delete a terminal (non-active) job record from the queue history."""
+        validated = _validate_job_id(job_id)
+        with self._lock:
+            for idx, job in enumerate(self._jobs):
+                if job.job_id == validated:
+                    if job.status in _ACTIVE_STATUSES:
+                        raise JobConflictError(
+                            f"Cannot delete active job {validated} in status {job.status!r}",
+                            code="job_active",
+                        )
+                    self._jobs.pop(idx)
+                    self._save_locked()
+                    return
+            raise JobNotFoundError(f"Job not found: {validated}")
+
+    def clear_finished_jobs(self) -> int:
+        """Remove all completed, failed, and cancelled jobs while keeping active ones."""
+        with self._lock:
+            before = len(self._jobs)
+            self._jobs = [job for job in self._jobs if job.status in _ACTIVE_STATUSES]
+            removed = before - len(self._jobs)
+            if removed > 0:
+                self._save_locked()
+            return removed
+
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         """Cancel a queued job; running or terminal jobs cannot be cancelled."""
         validated = _validate_job_id(job_id)
@@ -333,6 +392,52 @@ class JobQueueService:
             else:
                 raise JobNotFoundError(f"Job not found: {validated}")
         return self._enrich(snapshot)
+
+    def retry_job(self, job_id: str) -> dict[str, Any]:
+        """Re-enqueue a failed or cancelled job while preserving version and cached stages."""
+        validated = _validate_job_id(job_id)
+        with self._lock:
+            target = next((job for job in self._jobs if job.job_id == validated), None)
+            if target is None:
+                raise JobNotFoundError(f"Job not found: {validated}")
+            if target.status not in {"failed", "cancelled"}:
+                raise JobConflictError(
+                    f"Cannot retry job {validated} in status {target.status!r}",
+                    code="job_not_retryable",
+                )
+            snapshot = target.model_copy()
+        return self.submit_job(
+            snapshot.arxiv_input,
+            version_id=snapshot.version_id,
+            label=snapshot.label,
+            force=False,
+        )
+
+    def delete_job(self, job_id: str) -> None:
+        """Delete a terminal (non-active) job record from the queue history."""
+        validated = _validate_job_id(job_id)
+        with self._lock:
+            for idx, job in enumerate(self._jobs):
+                if job.job_id == validated:
+                    if job.status in _ACTIVE_STATUSES:
+                        raise JobConflictError(
+                            f"Cannot delete active job {validated} in status {job.status!r}",
+                            code="job_active",
+                        )
+                    self._jobs.pop(idx)
+                    self._save_locked()
+                    return
+            raise JobNotFoundError(f"Job not found: {validated}")
+
+    def clear_finished_jobs(self) -> int:
+        """Remove all completed, failed, and cancelled jobs while keeping active ones."""
+        with self._lock:
+            before = len(self._jobs)
+            self._jobs = [job for job in self._jobs if job.status in _ACTIVE_STATUSES]
+            removed = before - len(self._jobs)
+            if removed > 0:
+                self._save_locked()
+            return removed
 
     def _enrich(self, job: JobRecord) -> dict[str, Any]:
         store = PaperStore(self.data_dir, job.paper_id, version_id=job.version_id)

@@ -7,8 +7,8 @@
     <title>ArXtract</title>
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="icon" href="/static/icon-192.png" type="image/png">
-    <link rel="stylesheet" href="/static/styles.css">
-    <script src="/static/app.js" defer></script>
+    <link rel="stylesheet" href="/static/styles.css?v=2">
+    <script src="/static/app.js?v=2" defer></script>
   </head>
   <body>
     <main class="library-main">
@@ -64,7 +64,10 @@
       <section id="jobs-section" class="jobs-section" aria-labelledby="jobs-heading" hidden>
         <div class="jobs-header">
           <h2 id="jobs-heading" class="section-title">분석 작업 큐</h2>
-          <span id="jobs-active-count" class="version-pill" hidden></span>
+          <div class="jobs-header-actions">
+            <span id="jobs-active-count" class="version-pill" hidden></span>
+            <button id="jobs-clear-btn" type="button" class="small-btn" hidden>완료·실패 정리</button>
+          </div>
         </div>
         <ul id="jobs-list" class="jobs-list"></ul>
       </section>
