@@ -13,6 +13,7 @@ from urllib.parse import quote
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdown_it import MarkdownIt
 
+from arxtract.schemas import PlannedUnit
 from arxtract.storage import PaperStore
 from arxtract.web.services.assets import AssetService
 from arxtract.web.services.library import PaperBundle, build_cited_sources_map
@@ -31,6 +32,14 @@ _KATEX_FONT_SRC_RE = re.compile(
 
 _SKIP_CITE_PARENTS = frozenset({"code", "pre", "a", "button", "script", "style"})
 _SKIP_CITE_CLASSES = frozenset({"math-inline", "math-display", "math-display-inline"})
+
+_META_OVERVIEW_HEADINGS = frozenset({"학습 목표 및 가이드", "learning overview"})
+_META_TOC_HEADINGS = frozenset({"목차", "table of contents"})
+_META_GLOSSARY_HEADINGS = frozenset({"핵심 용어", "key glossary"})
+_META_INDEX_HEADINGS = frozenset({"원문 섹션 인덱스", "source section index"})
+_UNIT_SUMMARY_PREFIXES = ("핵심 요약:", "단원 요약:", "Unit Summary:")
+_SUB_SUMMARY_PREFIXES = ("요약:", "핵심 요약:", "Summary:")
+_URL_PREFIXES = ("http://", "https://", "/", "data:", "file:")
 
 
 def _safe_json_for_script(data: object) -> str:
@@ -151,6 +160,334 @@ def _review_badge_info(bundle: PaperBundle) -> tuple[str, str]:
     return f"검토 필요 ({bundle.review.remaining_error_count})", "badge-fail"
 
 
+def _norm_heading(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def _extract_summary_blockquote(
+    soup: BeautifulSoup,
+    node: Tag,
+    prefixes: tuple[str, ...],
+) -> Tag | None:
+    """Extract a `> **핵심 요약:**` / `> **요약:**` blockquote into a `.tree-preview` `<p>`."""
+    if node.name != "blockquote":
+        return None
+    full_text = node.get_text(" ", strip=True)
+    matched_prefix = next((p for p in prefixes if full_text.startswith(p)), None)
+    if matched_prefix is None:
+        return None
+
+    preview_p = soup.new_tag("p", attrs={"class": "tree-preview"})
+    p_blocks = [child for child in node.children if isinstance(child, Tag) and child.name == "p"]
+    blocks = p_blocks if p_blocks else [node]
+
+    for block_idx, block in enumerate(blocks):
+        if block_idx > 0:
+            preview_p.append(NavigableString(" "))
+        children = list(block.contents)
+        if block_idx == 0:
+            # Strip leading whitespace nodes before the prefix label.
+            while children and isinstance(children[0], NavigableString) and not str(children[0]).strip():
+                children.pop(0)
+            if children and isinstance(children[0], Tag) and children[0].name in {"strong", "b"}:
+                label_txt = children[0].get_text(" ", strip=True)
+                if label_txt.startswith(matched_prefix):
+                    children.pop(0)
+                    if children and isinstance(children[0], NavigableString):
+                        children[0] = NavigableString(str(children[0]).lstrip())
+            elif children and isinstance(children[0], NavigableString):
+                raw_first = str(children[0]).lstrip()
+                if raw_first.startswith(matched_prefix):
+                    children[0] = NavigableString(raw_first[len(matched_prefix) :].lstrip())
+        for child in children:
+            preview_p.append(child.extract() if isinstance(child, (Tag, NavigableString)) else child)
+
+    if not preview_p.get_text(" ", strip=True):
+        return None
+    return preview_p
+
+
+def _build_fallback_preview(soup: BeautifulSoup, nodes: list[Tag], *, max_chars: int = 160) -> Tag | None:
+    """Create a concise non-destructive preview from the first prose node when no summary exists."""
+    for node in nodes:
+        if node.name not in {"p", "ul", "ol"}:
+            continue
+        source_node = node.find("li") if node.name in {"ul", "ol"} else node
+        if source_node is None:
+            continue
+        clone = BeautifulSoup(str(source_node), "html.parser")
+        for ref_el in clone.select(".loc-ref-group, .loc-ref"):
+            ref_el.decompose()
+        text = re.sub(r"\s+", " ", clone.get_text(" ", strip=True)).strip()
+        text = re.sub(r"\s+([.,!?;:])", r"\1", text)
+        if not text:
+            continue
+        # Cut cleanly at sentence end or max_chars.
+        snippet = text
+        sentence_end = re.search(r"(?<=[.!?다])\s+", text)
+        if sentence_end and 25 <= sentence_end.start() <= max_chars:
+            snippet = text[: sentence_end.start() + 1].strip()
+        elif len(text) > max_chars:
+            snippet = text[: max_chars - 1].rstrip(" ,;:") + "…"
+        p = soup.new_tag("p", attrs={"class": "tree-preview"})
+        p.string = snippet
+        return p
+    return None
+
+
+def _make_caret(soup: BeautifulSoup) -> Tag:
+    caret = soup.new_tag("span", attrs={"class": "tree-caret", "aria-hidden": "true"})
+    caret.string = "▸"
+    return caret
+
+
+def _build_tree_dom(
+    soup: BeautifulSoup,
+    bundle: PaperBundle,
+    *,
+    mode: RenderMode,
+) -> list[dict[str, object]]:
+    """Transform flat h2/h3 sections into a 3-level collapsible `<details>` tree."""
+    is_print = mode == "print"
+    raw_children = [
+        node
+        for node in list(soup.contents)
+        if isinstance(node, Tag) and node.name != "hr"
+    ]
+
+    preamble: list[Tag] = []
+    sections: list[tuple[Tag, list[Tag]]] = []
+    cur_h2: Tag | None = None
+    cur_nodes: list[Tag] = []
+
+    for node in raw_children:
+        if node.name == "h2":
+            if cur_h2 is None:
+                cur_h2 = node
+                cur_nodes = []
+            else:
+                sections.append((cur_h2, cur_nodes))
+                cur_h2 = node
+                cur_nodes = []
+        elif cur_h2 is None:
+            preamble.append(node)
+        else:
+            cur_nodes.append(node)
+    if cur_h2 is not None:
+        sections.append((cur_h2, cur_nodes))
+
+    if not sections:
+        return []
+
+    overview_blocks: list[tuple[Tag, list[Tag]]] = []
+    index_blocks: list[tuple[Tag, list[Tag]]] = []
+    content_sections: list[tuple[Tag, list[Tag]]] = []
+
+    for h2_tag, body_nodes in sections:
+        key = _norm_heading(h2_tag.get_text(" ", strip=True))
+        if key in _META_OVERVIEW_HEADINGS or key in _META_GLOSSARY_HEADINGS:
+            overview_blocks.append((h2_tag, body_nodes))
+        elif key in _META_TOC_HEADINGS:
+            if is_print:
+                overview_blocks.append((h2_tag, body_nodes))
+        elif key in _META_INDEX_HEADINGS:
+            index_blocks.append((h2_tag, body_nodes))
+        else:
+            content_sections.append((h2_tag, body_nodes))
+
+    plan_units: list[PlannedUnit] = list(bundle.plan.units) if bundle.plan is not None else []
+    plan_by_norm = {_norm_heading(u.title): u for u in plan_units}
+    use_positional_plan = len(content_sections) == len(plan_units) and len(plan_units) > 0
+
+    toc: list[dict[str, object]] = []
+    seq = 0
+    tree_roots: list[Tag] = []
+
+    if preamble:
+        pre_div = soup.new_tag("div", attrs={"class": "tree-preamble"})
+        for tag in preamble:
+            pre_div.append(tag.extract())
+        tree_roots.append(pre_div)
+
+    if overview_blocks:
+        seq += 1
+        meta_id = f"sec-{seq}"
+        meta_attrs: dict[str, str] = {"class": "tree-node tree-meta", "id": meta_id}
+        if is_print:
+            meta_attrs["open"] = ""
+        meta_details = soup.new_tag("details", attrs=meta_attrs)
+        meta_summary = soup.new_tag("summary", attrs={"class": "tree-summary tree-meta-summary"})
+        meta_summary.append(_make_caret(soup))
+        meta_title = soup.new_tag("span", attrs={"class": "tree-meta-title"})
+        is_english_overview = any("overview" in _norm_heading(h.get_text(" ", strip=True)) for h, _ in overview_blocks)
+        meta_title_text = "Learning Overview & Key Glossary" if is_english_overview else "학습 가이드 · 핵심 용어"
+        meta_title.string = meta_title_text
+        meta_summary.append(meta_title)
+        meta_details.append(meta_summary)
+
+        meta_body = soup.new_tag("div", attrs={"class": "tree-detail"})
+        for h2_tag, body_nodes in overview_blocks:
+            sub_h = soup.new_tag("h3", attrs={"class": "meta-sub-heading"})
+            sub_h.string = h2_tag.get_text(" ", strip=True)
+            meta_body.append(sub_h)
+            for node in body_nodes:
+                meta_body.append(node.extract())
+        meta_details.append(meta_body)
+        tree_roots.append(meta_details)
+        toc.append({"id": meta_id, "level": 2, "text": meta_title_text})
+
+    for idx, (h2_tag, body_nodes) in enumerate(content_sections):
+        seq += 1
+        unit_sec_id = f"sec-{seq}"
+        unit_title_text = h2_tag.get_text(" ", strip=True)
+        matched_unit = plan_by_norm.get(_norm_heading(unit_title_text))
+        if matched_unit is None and use_positional_plan:
+            matched_unit = plan_units[idx]
+
+        extracted_nodes = [node.extract() for node in body_nodes]
+        unit_preview: Tag | None = None
+        if extracted_nodes:
+            unit_preview = _extract_summary_blockquote(soup, extracted_nodes[0], _UNIT_SUMMARY_PREFIXES)
+            if unit_preview is not None:
+                extracted_nodes.pop(0)
+        if unit_preview is None and matched_unit is not None and matched_unit.objective:
+            unit_preview = soup.new_tag("p", attrs={"class": "tree-preview"})
+            unit_preview.string = matched_unit.objective
+        if unit_preview is None:
+            unit_preview = _build_fallback_preview(soup, extracted_nodes)
+
+        # Group body nodes into unit intro + h3 subtopics.
+        intro_nodes: list[Tag] = []
+        sub_groups: list[tuple[Tag, list[Tag]]] = []
+        cur_h3: Tag | None = None
+        cur_sub_nodes: list[Tag] = []
+        for node in extracted_nodes:
+            if node.name == "h3":
+                if cur_h3 is not None:
+                    sub_groups.append((cur_h3, cur_sub_nodes))
+                cur_h3 = node
+                cur_sub_nodes = []
+            elif cur_h3 is None:
+                intro_nodes.append(node)
+            else:
+                cur_sub_nodes.append(node)
+        if cur_h3 is not None:
+            sub_groups.append((cur_h3, cur_sub_nodes))
+
+        unit_attrs: dict[str, str] = {"class": "tree-node tree-unit", "id": unit_sec_id}
+        if is_print:
+            unit_attrs["open"] = ""
+        unit_details = soup.new_tag("details", attrs=unit_attrs)
+        unit_summary = soup.new_tag("summary", attrs={"class": "tree-summary tree-unit-summary"})
+        unit_summary.append(_make_caret(soup))
+
+        heading_block = soup.new_tag("div", attrs={"class": "tree-heading-block"})
+        unit_head = soup.new_tag("div", attrs={"class": "tree-unit-head"})
+        if matched_unit is not None:
+            ubadge = soup.new_tag("span", attrs={"class": "unit-badge"})
+            ubadge.string = matched_unit.unit_id
+            unit_head.append(ubadge)
+        h2_el = soup.new_tag("h2", attrs={"class": "tree-unit-title"})
+        for child in list(h2_tag.contents):
+            h2_el.append(child.extract() if isinstance(child, (Tag, NavigableString)) else child)
+        unit_head.append(h2_el)
+        if sub_groups:
+            cbadge = soup.new_tag("span", attrs={"class": "tree-count-badge"})
+            cbadge.string = f"{len(sub_groups)}개 세부주제"
+            unit_head.append(cbadge)
+        heading_block.append(unit_head)
+        if unit_preview is not None:
+            heading_block.append(unit_preview)
+        unit_summary.append(heading_block)
+        unit_details.append(unit_summary)
+
+        toc_label = f"{matched_unit.unit_id} · {unit_title_text}" if matched_unit is not None else unit_title_text
+        toc.append({"id": unit_sec_id, "level": 2, "text": toc_label})
+
+        children_wrap = soup.new_tag(
+            "div",
+            attrs={"class": "tree-children" if sub_groups else "tree-children tree-detail"},
+        )
+        if intro_nodes:
+            if sub_groups:
+                intro_wrap = soup.new_tag("div", attrs={"class": "tree-unit-intro"})
+                for node in intro_nodes:
+                    intro_wrap.append(node)
+                children_wrap.append(intro_wrap)
+            else:
+                for node in intro_nodes:
+                    children_wrap.append(node)
+
+        for h3_tag, sub_nodes in sub_groups:
+            seq += 1
+            sub_sec_id = f"sec-{seq}"
+            sub_title_text = h3_tag.get_text(" ", strip=True)
+            sub_preview: Tag | None = None
+            if sub_nodes:
+                sub_preview = _extract_summary_blockquote(soup, sub_nodes[0], _SUB_SUMMARY_PREFIXES)
+                if sub_preview is not None:
+                    sub_nodes.pop(0)
+            if sub_preview is None:
+                sub_preview = _build_fallback_preview(soup, sub_nodes)
+
+            sub_attrs: dict[str, str] = {"class": "tree-node tree-sub", "id": sub_sec_id}
+            if is_print:
+                sub_attrs["open"] = ""
+            sub_details = soup.new_tag("details", attrs=sub_attrs)
+            sub_summary = soup.new_tag("summary", attrs={"class": "tree-summary tree-sub-summary"})
+            sub_summary.append(_make_caret(soup))
+
+            sub_head_block = soup.new_tag("div", attrs={"class": "tree-heading-block"})
+            h3_el = soup.new_tag("h3", attrs={"class": "tree-sub-title"})
+            for child in list(h3_tag.contents):
+                h3_el.append(child.extract() if isinstance(child, (Tag, NavigableString)) else child)
+            sub_head_block.append(h3_el)
+            if sub_preview is not None:
+                sub_head_block.append(sub_preview)
+            sub_summary.append(sub_head_block)
+            sub_details.append(sub_summary)
+
+            if sub_nodes:
+                detail_div = soup.new_tag("div", attrs={"class": "tree-detail"})
+                for node in sub_nodes:
+                    detail_div.append(node)
+                sub_details.append(detail_div)
+
+            children_wrap.append(sub_details)
+            toc.append({"id": sub_sec_id, "level": 3, "text": sub_title_text})
+
+        unit_details.append(children_wrap)
+        tree_roots.append(unit_details)
+
+    if index_blocks:
+        seq += 1
+        idx_id = f"sec-{seq}"
+        idx_attrs: dict[str, str] = {"class": "tree-node tree-meta", "id": idx_id}
+        if is_print:
+            idx_attrs["open"] = ""
+        idx_details = soup.new_tag("details", attrs=idx_attrs)
+        idx_summary = soup.new_tag("summary", attrs={"class": "tree-summary tree-meta-summary"})
+        idx_summary.append(_make_caret(soup))
+        idx_title = soup.new_tag("span", attrs={"class": "tree-meta-title"})
+        idx_title_text = index_blocks[0][0].get_text(" ", strip=True)
+        idx_title.string = idx_title_text
+        idx_summary.append(idx_title)
+        idx_details.append(idx_summary)
+        idx_body = soup.new_tag("div", attrs={"class": "tree-detail"})
+        for _, body_nodes in index_blocks:
+            for node in body_nodes:
+                idx_body.append(node.extract())
+        idx_details.append(idx_body)
+        tree_roots.append(idx_details)
+        toc.append({"id": idx_id, "level": 2, "text": idx_title_text})
+
+    soup.clear()
+    for root_el in tree_roots:
+        soup.append(root_el)
+
+    return toc
+
+
 def _postprocess_article_html(
     bundle: PaperBundle,
     raw_article_html: str,
@@ -160,7 +497,7 @@ def _postprocess_article_html(
     asset_service: AssetService | None,
     store: PaperStore,
 ) -> tuple[str, list[dict[str, object]], list[str]]:
-    """Enhance rendered HTML with tables, callouts, TOC IDs, assets, and [loc_id] chips."""
+    """Enhance rendered HTML with tables, callouts, numbered [loc_id] chips, assets, and 3-level tree."""
     soup = BeautifulSoup(raw_article_html, "html.parser")
 
     # Strip leading duplicate `# Title` + metadata bullets when rendered in hero header.
@@ -189,23 +526,8 @@ def _postprocess_article_html(
                 classes.append("callout-note")
             bq["class"] = classes
 
-    # Assign heading IDs and build TOC.
-    toc: list[dict[str, object]] = []
-    sec_seq = 0
-    for heading in soup.find_all(["h2", "h3"]):
-        sec_seq += 1
-        hid = f"sec-{sec_seq}"
-        heading["id"] = hid
-        toc.append(
-            {
-                "id": hid,
-                "level": int(heading.name[1]),
-                "text": heading.get_text(" ", strip=True),
-            }
-        )
-
-    # Rewrite figure image sources.
-    for img in soup.find_all("img"):
+    # Rewrite figure image sources and replace non-URL placeholders (e.g., alg1/LST1).
+    for img in list(soup.find_all("img")):
         src = str(img.get("src") or "").strip()
         filename = asset_map.get(src)
         if filename:
@@ -217,13 +539,18 @@ def _postprocess_article_html(
                 img["src"] = asset_service.asset_data_uri(bundle.paper.paper_id, filename)
             elif mode == "print":
                 img["src"] = store.asset_path(filename).resolve().as_uri()
+        elif not src.startswith(_URL_PREFIXES):
+            alt_text = str(img.get("alt") or src or "Figure").strip()
+            note = soup.new_tag("div", attrs={"class": "missing-media-note"})
+            note.string = f"[{alt_text}] (이미지 없는 알고리즘/리스팅 항목)"
+            img.replace_with(note)
         elif mode == "interactive":
             img["loading"] = "lazy"
 
-    # Convert valid inline [loc_id] citations into clickable buttons (or print spans).
+    # Convert valid inline [loc_id] citations into numbered footnote chips (toggleable to full IDs).
     valid_locs = bundle.paper.valid_loc_ids()
     cited_locs: list[str] = []
-    seen_cited: set[str] = set()
+    loc_to_num: dict[str, int] = {}
 
     for text_node in list(soup.descendants):
         if not isinstance(text_node, NavigableString):
@@ -258,16 +585,20 @@ def _postprocess_article_html(
             if m.start() > pos:
                 text_node.insert_before(NavigableString(raw_str[pos : m.start()]))
 
+            nums: list[int] = []
+            for loc in parts:
+                if loc not in loc_to_num:
+                    loc_to_num[loc] = len(cited_locs) + 1
+                    cited_locs.append(loc)
+                nums.append(loc_to_num[loc])
+
             if mode == "print":
                 span = soup.new_tag("span", attrs={"class": "loc-ref loc-ref-print"})
-                span.string = "[" + ", ".join(parts) + "]"
+                span.string = "[" + ", ".join(str(n) for n in nums) + "]"
                 text_node.insert_before(span)
             else:
                 group = soup.new_tag("span", attrs={"class": "loc-ref-group"})
-                for idx, loc in enumerate(parts):
-                    if loc not in seen_cited:
-                        seen_cited.add(loc)
-                        cited_locs.append(loc)
+                for idx, (loc, num) in enumerate(zip(parts, nums)):
                     if idx > 0:
                         group.append(NavigableString(" "))
                     btn = soup.new_tag(
@@ -276,10 +607,17 @@ def _postprocess_article_html(
                             "type": "button",
                             "class": "loc-ref",
                             "data-loc": loc,
+                            "data-ref-num": str(num),
+                            "title": f"원문 {loc} 보기",
                             "aria-label": f"원문 {loc} 보기",
                         },
                     )
-                    btn.string = loc
+                    num_span = soup.new_tag("span", attrs={"class": "loc-ref-num"})
+                    num_span.string = f"[{num}]"
+                    id_span = soup.new_tag("span", attrs={"class": "loc-ref-id"})
+                    id_span.string = f"[{loc}]"
+                    btn.append(num_span)
+                    btn.append(id_span)
                     group.append(btn)
                 text_node.insert_before(group)
             pos = m.end()
@@ -288,6 +626,7 @@ def _postprocess_article_html(
             text_node.insert_before(NavigableString(raw_str[pos:]))
         text_node.extract()
 
+    toc = _build_tree_dom(soup, bundle, mode=mode)
     return str(soup), toc, cited_locs
 
 
@@ -431,6 +770,14 @@ def _render_reader_shell(
         f'</aside>\n'
         f'<main class="reader-main">\n'
         f"{hero_html}\n"
+        f'<div class="tree-toolbar" role="region" aria-label="보기 설정">\n'
+        f'  <div class="tree-toolbar-group" role="group" aria-label="트리 펼침 깊이">\n'
+        f'    <button type="button" id="tree-collapse-all" class="tree-tool-btn active">큰 주제만</button>\n'
+        f'    <button type="button" id="tree-expand-sub" class="tree-tool-btn">세부주제까지</button>\n'
+        f'    <button type="button" id="tree-expand-all" class="tree-tool-btn">전체 펼치기</button>\n'
+        f'  </div>\n'
+        f'  <button type="button" id="toggle-loc-ids" class="tree-tool-btn" aria-pressed="false">원문 ID 표시</button>\n'
+        f'</div>\n'
         f'<article id="paper-article" class="paper-article">{article_html}</article>\n'
         f'</main>\n'
         f'<div id="source-backdrop" class="backdrop" hidden></div>\n'
@@ -494,13 +841,13 @@ def render_reader_html(
         '<link rel="manifest" href="/manifest.webmanifest">\n'
         '<link rel="icon" href="/static/icon-192.png" type="image/png">\n'
         '<link rel="stylesheet" href="/static/vendor/katex/katex.min.css">\n'
-        '<link rel="stylesheet" href="/static/styles.css">\n'
-        '<link rel="stylesheet" href="/static/reader.css">'
+        '<link rel="stylesheet" href="/static/styles.css?v=3">\n'
+        '<link rel="stylesheet" href="/static/reader.css?v=3">'
     )
     body_scripts = (
         '<script defer src="/static/vendor/katex/katex.min.js"></script>\n'
         '<script defer src="/static/vendor/katex/auto-render.min.js"></script>\n'
-        '<script defer src="/static/reader.js"></script>'
+        '<script defer src="/static/reader.js?v=3"></script>'
     )
     return _render_reader_shell(
         bundle,

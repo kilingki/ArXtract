@@ -126,21 +126,50 @@ def parse_draft_output(
     return markdown, meta
 
 
+def _truncate_markdown_table(markdown_table: str, max_chars: int) -> str:
+    if len(markdown_table) <= max_chars:
+        return markdown_table
+    suffix = "\n... (truncated)"
+    budget = max(80, max_chars - len(suffix))
+    lines = markdown_table.splitlines()
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        add_len = len(line) + (1 if kept else 0)
+        if kept and used + add_len > budget:
+            break
+        kept.append(line)
+        used += add_len
+    if not kept:
+        return markdown_table[:budget].rstrip() + suffix
+    return "\n".join(kept) + suffix
+
+
+def _serialized_chars(payload: Any) -> int:
+    return len(json.dumps(payload, ensure_ascii=False))
+
+
 def gather_unit_materials(
     paper: StructuredPaper,
     unified: UnifiedKnowledge,
     unit: PlannedUnit,
     *,
     max_supporting_chars: int = 8500,
+    max_total_chars: int = 42000,
 ) -> dict[str, Any]:
-    """Assemble exact UKUs, supporting source paragraphs, and media for a single unit."""
+    """Assemble bounded UKUs, round-robin source paragraphs, and media for a single unit."""
     uku_map: dict[str, UnifiedKnowledgeUnit] = {u.uku_id: u for u in unified.units}
     para_map = paper.paragraph_by_loc()
     eq_map = paper.equation_by_id()
     fig_map = paper.figure_by_id()
     tbl_map = paper.table_by_id()
 
-    primary_ukus = [uku_map[uid].model_dump(mode="json") for uid in unit.primary_uku_ids]
+    primary_ukus: list[dict[str, Any]] = []
+    for uid in unit.primary_uku_ids:
+        dumped = uku_map[uid].model_dump(mode="json")
+        dumped.pop("source_eku_ids", None)
+        primary_ukus.append(dumped)
+
     reference_ukus = [
         {
             "uku_id": uku_map[uid].uku_id,
@@ -152,11 +181,15 @@ def gather_unit_materials(
 
     ordered_locs: list[str] = []
     seen_locs: set[str] = set()
-    for uid in unit.primary_uku_ids:
-        for loc in uku_map[uid].source_locs:
-            if loc not in seen_locs:
-                seen_locs.add(loc)
-                ordered_locs.append(loc)
+    max_loc_len = max((len(uku_map[uid].source_locs) for uid in unit.primary_uku_ids), default=0)
+    for loc_idx in range(max_loc_len):
+        for uid in unit.primary_uku_ids:
+            locs = uku_map[uid].source_locs
+            if loc_idx < len(locs):
+                loc = locs[loc_idx]
+                if loc not in seen_locs:
+                    seen_locs.add(loc)
+                    ordered_locs.append(loc)
     for eq_id in unit.equation_ids:
         ctx_loc = eq_map[eq_id].context_loc_id
         if ctx_loc and ctx_loc not in seen_locs:
@@ -203,7 +236,7 @@ def gather_unit_materials(
         }
         for tid in unit.table_ids
     ]
-    return {
+    payload: dict[str, Any] = {
         "primary_ukus": primary_ukus,
         "reference_ukus": reference_ukus,
         "supporting_paragraphs": supporting_paragraphs,
@@ -211,6 +244,27 @@ def gather_unit_materials(
         "figures": figures,
         "tables": tables,
     }
+
+    if _serialized_chars(payload) > max_total_chars:
+        for item in primary_ukus:
+            item.pop("evidence_quotes", None)
+
+    if _serialized_chars(payload) > max_total_chars and tables:
+        table_budget = max(600, max_total_chars // 3)
+        if _serialized_chars(tables) > table_budget:
+            per_table_cap = max(280, (table_budget // len(tables)) - 120)
+            for tbl in tables:
+                tbl["markdown_table"] = _truncate_markdown_table(tbl["markdown_table"], per_table_cap)
+
+    while _serialized_chars(payload) > max_total_chars and len(supporting_paragraphs) > 1:
+        supporting_paragraphs.pop()
+
+    if _serialized_chars(payload) > max_total_chars:
+        for item in primary_ukus:
+            item["complementary_aspects"] = []
+            item["detailed_points"] = list(item.get("detailed_points", []))[:3]
+
+    return payload
 
 
 def assemble_final_markdown(

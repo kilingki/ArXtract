@@ -803,6 +803,77 @@ class TestWebPWA(unittest.TestCase):
                         break
                     time.sleep(0.05)
 
+    def test_reader_three_level_tree_summaries_footnotes_and_print_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            store = _seed_sample_paper(data_dir, "2401.00001")
+            store.save_final_markdown(
+                "# Tree Paper\n\n"
+                "- **arXiv ID:** `2401.00001`\n"
+                "- **Source HTML:** https://arxiv.org/html/2401.00001\n"
+                "- **Authors:** Alice Kim\n\n"
+                "## 학습 목표 및 가이드\n\n"
+                "- **학습 목표:** Tree rendering.\n\n"
+                "## 목차\n\n"
+                "1. **핵심 개념** (`LU-01`) — Learn core equation\n\n"
+                "## 핵심 용어\n\n"
+                "- **Surrogate Model** (`LU-01`): Approximation model.\n\n"
+                "## 핵심 개념\n\n"
+                "> **핵심 요약:** 단원 전체를 한눈에 요약합니다.\n\n"
+                "### 세부 원리 1\n\n"
+                "> **요약:** 첫 번째 세부주제 요약입니다.\n\n"
+                "본문 설명 $x < y$ [S1.p1].\n\n"
+                "![Algorithm 1](alg1)\n\n"
+                "### 세부 원리 2 (요약 블록 없음)\n\n"
+                "첫 문장이 미리보기 요약으로 추출됩니다 [S1.E1]. 두 번째 문장은 펼쳤을 때만 보입니다.\n\n"
+                "## 원문 섹션 인덱스\n\n"
+                "- `S1`: 1 Introduction\n"
+            )
+            fetcher = _FakeAssetFetcher()
+            app = create_app(data_dir, frontend_dir=DEFAULT_FRONTEND_DIR, asset_fetcher=fetcher)
+            with TestClient(app) as client:
+                r = client.get("/papers/2401.00001")
+                self.assertEqual(r.status_code, 200)
+                body = r.text
+
+                # Toolbar controls and tree levels present; collapsed by default in interactive mode.
+                self.assertIn('id="tree-collapse-all"', body)
+                self.assertIn('id="tree-expand-sub"', body)
+                self.assertIn('id="tree-expand-all"', body)
+                self.assertIn('id="toggle-loc-ids"', body)
+                self.assertIn('class="tree-node tree-meta"', body)
+                self.assertIn('class="tree-node tree-unit"', body)
+                self.assertIn('class="tree-node tree-sub"', body)
+                self.assertIn("단원 전체를 한눈에 요약합니다.", body)
+                self.assertIn("첫 번째 세부주제 요약입니다.", body)
+                self.assertIn("첫 문장이 미리보기 요약으로 추출됩니다.", body)
+                self.assertNotIn('<details class="tree-node tree-unit" id="sec-2" open', body)
+
+                # Footnote numbered chips [1], [2] with toggleable loc_id spans, and broken non-URL img fixed.
+                self.assertIn('data-loc="S1.p1" data-ref-num="1"', body)
+                self.assertIn('class="loc-ref-num">[1]</span>', body)
+                self.assertIn('class="loc-ref-id">[S1.p1]</span>', body)
+                self.assertIn('data-loc="S1.E1" data-ref-num="2"', body)
+                self.assertIn('class="missing-media-note"', body)
+                self.assertNotIn('<img src="alg1"', body)
+
+                # Offline export keeps collapsible details and numbered footnotes.
+                r_off = client.get("/api/papers/2401.00001/export/html")
+                self.assertEqual(r_off.status_code, 200)
+                self.assertIn('class="tree-node tree-unit"', r_off.text)
+                self.assertIn('class="tree-node tree-sub"', r_off.text)
+                self.assertIn('class="loc-ref-num">[1]</span>', r_off.text)
+
+            # Print HTML opens all details nodes automatically for PDF rendering.
+            from arxtract.web.services.library import PaperLibrary
+            from arxtract.web.services.render import render_print_html
+
+            bundle = PaperLibrary(data_dir).load_bundle("2401.00001")
+            print_html = render_print_html(bundle, asset_map={}, frontend_dir=DEFAULT_FRONTEND_DIR)
+            self.assertIn('<details class="tree-node tree-unit" id="sec-2" open="">', print_html)
+            self.assertIn('<details class="tree-node tree-sub" id="sec-3" open="">', print_html)
+            self.assertIn('class="loc-ref loc-ref-print">[1]</span>', print_html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -334,21 +334,242 @@
 button.loc-ref {
   display: inline-flex;
   align-items: center;
-  min-height: 1.5rem;
-  padding: 0.08rem 0.42rem;
-  margin: 0 0.1rem;
-  border: 1px solid #c3d3ea;
-  border-radius: 0.38rem;
-  background: #edf3fc;
+  min-height: auto;
+  padding: 0.02rem 0.34rem;
+  margin: 0 0.08rem;
+  border: 1px solid #d2dff2;
+  border-radius: 0.32rem;
+  background: #f1f6fd;
   color: var(--accent);
-  font-size: 0.78rem;
+  font-size: 0.72rem;
   font-weight: 700;
   line-height: 1.3;
-  vertical-align: baseline;
+  vertical-align: super;
 }
 
 button.loc-ref:hover {
   background: #dce8fa;
+}
+
+button.loc-ref .loc-ref-id {
+  display: none;
+}
+
+.paper-article.show-loc-ids button.loc-ref {
+  vertical-align: baseline;
+  font-size: 0.76rem;
+}
+
+.paper-article.show-loc-ids button.loc-ref .loc-ref-num {
+  display: none;
+}
+
+.paper-article.show-loc-ids button.loc-ref .loc-ref-id {
+  display: inline;
+}
+
+/* ---- 3-Level Tree Layout & Controls ---- */
+.tree-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+
+.tree-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.tree-tool-btn {
+  min-height: 2.15rem;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.tree-tool-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.tree-node {
+  margin-bottom: 0.75rem;
+}
+
+.tree-node:last-child {
+  margin-bottom: 0;
+}
+
+.tree-meta {
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: #f8fafd;
+}
+
+.tree-unit {
+  border: 1px solid var(--border);
+  border-radius: 0.85rem;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(23, 36, 55, 0.03);
+}
+
+.tree-unit[open] {
+  border-color: #b7c8e0;
+}
+
+.tree-sub {
+  border: 1px solid #e3ebf5;
+  border-radius: 0.65rem;
+  background: #fafcff;
+  margin-bottom: 0.6rem;
+}
+
+.tree-sub[open] {
+  background: var(--surface);
+  border-color: #c3d3ea;
+}
+
+.tree-summary {
+  list-style: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.8rem 0.9rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tree-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tree-meta-summary {
+  padding: 0.65rem 0.85rem;
+  align-items: center;
+}
+
+.tree-sub-summary {
+  padding: 0.68rem 0.8rem;
+}
+
+.tree-caret {
+  flex-shrink: 0;
+  width: 1.15rem;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--accent);
+  text-align: center;
+  transition: transform 0.14s ease;
+}
+
+.tree-node[open] > .tree-summary > .tree-caret {
+  transform: rotate(90deg);
+}
+
+.tree-heading-block {
+  flex: 1;
+  min-width: 0;
+}
+
+.tree-meta-title {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.tree-unit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.unit-badge {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.38rem;
+  background: #e3ecfa;
+  color: var(--accent-strong);
+  font-size: 0.74rem;
+  font-weight: 800;
+}
+
+.tree-count-badge {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.paper-article .tree-unit-title {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 1.12rem;
+  line-height: 1.38;
+  color: var(--accent-strong);
+}
+
+.paper-article .tree-sub-title {
+  margin: 0;
+  font-size: 0.98rem;
+  line-height: 1.4;
+  color: var(--accent);
+}
+
+.paper-article .tree-preview {
+  margin: 0.35rem 0 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.tree-children {
+  padding: 0.15rem 0.85rem 0.85rem 1.05rem;
+  margin-left: 0.65rem;
+  border-left: 2px solid #e1e9f5;
+}
+
+.tree-meta > .tree-detail {
+  padding: 0 0.9rem 0.85rem;
+  border-top: 1px solid #e6edf6;
+}
+
+.tree-sub > .tree-detail {
+  padding: 0.25rem 0.85rem 0.85rem;
+  border-top: 1px solid #edf2f8;
+}
+
+.tree-unit-intro {
+  margin-bottom: 0.75rem;
+}
+
+.meta-sub-heading {
+  margin: 0.9rem 0 0.45rem;
+  font-size: 0.95rem;
+  color: var(--accent);
+}
+
+.missing-media-note {
+  margin: 0.75rem 0;
+  padding: 0.55rem 0.75rem;
+  border: 1px dashed #b8c7db;
+  border-radius: 0.5rem;
+  background: #f8fafd;
+  color: var(--muted);
+  font-size: 0.88rem;
 }
 
 mark.search-hit {

@@ -6,11 +6,11 @@ import json
 from typing import Any
 
 PROMPT_VERSIONS: dict[str, str] = {
-    "extract": "extract-v2",
-    "integrate": "integrate-v2",
-    "plan": "plan-v4",
-    "write": "write-v3",
-    "review": "review-v4",
+    "extract": "extract-v3",
+    "integrate": "integrate-v3",
+    "plan": "plan-v5",
+    "write": "write-v4",
+    "review": "review-v5",
 }
 
 _KNOWLEDGE_CATEGORIES: list[str] = [
@@ -411,10 +411,15 @@ REVIEW_GLOBAL_JSON_SCHEMA: dict[str, Any] = {
 def _lang_instruction(output_language: str) -> str:
     if output_language == "ko":
         return (
-            "Write natural, rigorous technical Korean for explanations, titles, summaries, and notes. "
-            "Keep canonical English technical terms in parentheses on first mention (e.g., 스케일드 닷-프로덕트 어텐션(Scaled Dot-Product Attention)). "
-            "Never output Chinese (Hanzi) characters; use only Korean and English technical terms. "
-            "Preserve all LaTeX formulas, numbers, symbols, and proper nouns faithfully."
+            "Write clear, concise Korean prose the way a senior ML/CS researcher writes study notes. "
+            "KEEP standard English technical terms, model/algorithm/metric names, and abbreviations directly in English "
+            "(e.g., Gaussian Process (GP), Surrogate Model, Acquisition Function, Expected Improvement (EI), "
+            "Upper Confidence Bound (UCB), Ablation Study, Multi-Armed Bandit, Zero-shot, In-context, Fine-tuning, "
+            "Hyperparameter, Lengthscale, Self-Attention, Multi-Head Attention, Positional Encoding, Transformer, BLEU, F1). "
+            "NEVER invent forced Korean phonetic transliterations or awkward literal calques "
+            "(e.g., avoid '서리게이트', 'ABL레이션', '아블레이션', '상신계한계', '다팔 밴딧', '자연어 선분포', '착취', '스케일드 닷-프로덕트 어텐션'). "
+            "Use natural Korean only for explanations, logical transitions, and well-established plain terms (e.g., 탐색과 활용, 학습, 추론, 성능, 한계, 실험 설정). "
+            "Never output Chinese (Hanzi) characters; preserve all LaTeX formulas, numbers, symbols, and proper nouns faithfully."
         )
     return (
         "Write clear, rigorous academic English. "
@@ -826,16 +831,22 @@ def build_plan_detail_messages(
 
 def _write_format_instructions(output_language: str) -> str:
     note_label = "보충 해설:" if output_language == "ko" else "Explanatory Note:"
+    unit_summary_label = "핵심 요약:" if output_language == "ko" else "Unit Summary:"
+    sub_summary_label = "요약:" if output_language == "ko" else "Summary:"
     return (
-        "Output format requirements:\n"
-        "1. Write clean, mobile-friendly Markdown starting with `## <unit_title>`.\n"
-        "2. LENGTH BUDGET: Target roughly 700-1200 words (well under 2800 tokens) per unit so the full Markdown and trailing ARXTRACT_META block never truncate at 4096 tokens.\n"
-        "3. Cite paper claims and quantitative facts inline with exact bracketed location IDs from `supporting_paragraphs`, e.g. `[S3.SS2.SSS1.p1]` or `[abstract1.1]` (do NOT invent prose labels like `[Figure 1]` or `[Section 3]`, and NEVER cite internal knowledge IDs like `[UKU-0003]` or `[EKU-0001]` inline).\n"
-        f"4. Explicitly distinguish explanatory intuition/interpretation from direct paper claims using a blockquote prefixed with `> **{note_label}** ...`.\n"
-        "5. Preserve planned equations using `$...$` or `$$...$$` and explain every variable/symbol and why the equation works.\n"
-        "6. Include planned figures (`![label](image_url)` with caption) or Markdown tables ONLY using the exact URLs/tables provided. Do NOT invent images, numbers, or citations.\n"
-        "7. Do NOT re-explain concepts already listed in `writing_context.defined_terms`; reference them briefly instead.\n"
-        "8. At the very end of your response, append EXACTLY this delimiter block with strictly valid JSON. "
+        "Output format requirements (3-level tree-structured Markdown):\n"
+        "1. Start with `## <unit_title>`, followed IMMEDIATELY by a concise 1–2 sentence unit takeaway blockquote:\n"
+        f"   `> **{unit_summary_label}** <1-2 sentences capturing what this unit establishes>`\n"
+        "2. Organize the unit into 2–5 focused subtopics using `### <subtopic_title>`. Immediately under EACH `###` heading, write a concise 1–2 sentence subtopic summary blockquote:\n"
+        f"   `> **{sub_summary_label}** <1-2 sentences capturing this subtopic's core point/result>`\n"
+        "   Below that summary blockquote, provide the full detailed explanation in short paragraphs (2–4 sentences each), bullet lists, or Markdown comparison tables.\n"
+        "3. LENGTH BUDGET: Target roughly 700-1200 words (well under 2800 tokens) per unit so the full Markdown and trailing ARXTRACT_META block never truncate at 4096 tokens.\n"
+        "4. Cite paper claims and quantitative facts inline with exact bracketed location IDs from `supporting_paragraphs`, e.g. `[S3.SS2.SSS1.p1]` or `[abstract1.1]` (do NOT invent prose labels like `[Figure 1]` or `[Section 3]`, and NEVER cite internal knowledge IDs like `[UKU-0003]` or `[EKU-0001]` inline).\n"
+        f"5. Explicitly distinguish explanatory intuition/interpretation from direct paper claims using a blockquote prefixed with `> **{note_label}** ...`.\n"
+        "6. Preserve planned equations using `$...$` or `$$...$$` and explain every variable/symbol and why the equation works.\n"
+        "7. Only emit Markdown image syntax `![label](image_url)` when a figure in `planned_figures` has a non-empty `http://` or `https://` URL in `image_urls`. For algorithms/listings or figures whose `image_urls` list is empty (e.g., `alg1`, `LST1`), summarize their steps/content in text, bullets, or a code block and cite `[fig_id]` instead of writing `![](fig_id)`. Include planned Markdown tables using the exact numbers provided.\n"
+        "8. Do NOT re-explain concepts already listed in `writing_context.defined_terms`; reference them briefly instead.\n"
+        "9. At the very end of your response, append EXACTLY this delimiter block with strictly valid JSON. "
         "In `cited_source_locs`, list ONLY exact ID strings like `S3.SS2.SSS1.p1`, `S3.E1`, `S4.T1`, `abstract1.1` (NOT prose labels). "
         "In `context_summary` and `defined_terms`, write plain text WITHOUT raw LaTeX commands or backslash `\\` characters (keep LaTeX formulas in the Markdown body above):\n"
         "<!-- ARXTRACT_META\n"
@@ -936,14 +947,17 @@ def build_review_unit_messages(
 ) -> list[dict[str, str]]:
     """Build messages for Stage 5 unit-level verification against assigned UKUs and source text."""
     note_label = "보충 해설:" if output_language == "ko" else "Explanatory Note:"
+    unit_summary_label = "핵심 요약:" if output_language == "ko" else "Unit Summary:"
+    sub_summary_label = "요약:" if output_language == "ko" else "Summary:"
     system = (
         "You are a strict scientific content reviewer for ArXtract.\n"
         "Ground truth for this unit includes ALL provided materials: `assigned_ukus`, `reference_ukus`, "
         "`supporting_paragraphs`, `planned_equations`, `planned_figures`, and `planned_tables`.\n"
         "Any number, metric, hyperparameter, or symbol present in `planned_tables`, `planned_equations`, "
         "`planned_figures`, or `reference_ukus` is grounded — NEVER flag it as hallucination.\n"
-        "Separate evaluation rules for body claims vs. explanatory blockquotes:\n"
+        "Separate evaluation rules for body claims vs. explanatory/summary blockquotes:\n"
         "- Main body claims and `[loc_id]` inline citations: strictly verify factual accuracy and quantitative fidelity against the provided ground-truth materials.\n"
+        f"- Summary blockquotes (`> **{unit_summary_label}**` / `> **{sub_summary_label}**`): concise high-level distillations of the detailed section below; omitting granular numbers/details inside these summary lines is expected (flag only direct factual contradictions).\n"
         f"- Explanatory blockquotes (`> **{note_label}** ...`): pedagogical intuition, analogies, and high-level interpretation are explicitly allowed by the writing guidelines. Flag a `faithfulness` error in an explanatory note ONLY if it directly contradicts the source paper or invents fake experimental numbers/citations.\n"
         "Check three dimensions:\n"
         "1. completeness: Are all assigned UKU core points, numbers, and formulas accurately covered?\n"

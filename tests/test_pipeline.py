@@ -984,6 +984,112 @@ class TestPipeline(unittest.TestCase):
                 compute_hash(s3.load_review_report().model_dump(mode="json")),
             )
 
+    def test_prompts_preserve_english_terms_and_require_tree_summaries(self) -> None:
+        from arxtract.prompts import _lang_instruction, build_write_messages
+
+        ko_inst = _lang_instruction("ko")
+        self.assertIn("KEEP standard English technical terms", ko_inst)
+        self.assertIn("NEVER invent forced Korean phonetic transliterations", ko_inst)
+
+        msgs = build_write_messages(
+            paper_title="Sample",
+            planned_unit={"unit_id": "LU-01", "title": "Unit", "objective": "Obj"},
+            primary_ukus=[],
+            reference_ukus=[],
+            supporting_paragraphs=[],
+            equations=[],
+            figures=[],
+            tables=[],
+            writing_context={"full_toc": [], "covered_units": [], "defined_terms": {}},
+            output_language="ko",
+        )
+        system_msg = msgs[0]["content"]
+        self.assertIn("핵심 요약:", system_msg)
+        self.assertIn("요약:", system_msg)
+        self.assertIn("image_urls", system_msg)
+
+    def test_gather_unit_materials_round_robin_and_total_budget(self) -> None:
+        from arxtract.schemas import PlannedUnit, UnifiedKnowledge, UnifiedKnowledgeUnit
+        from arxtract.stages.write import gather_unit_materials
+
+        paras = [
+            Paragraph(loc_id=f"S1.p{i}", section_id="S1", text=("word " * 120).strip())
+            for i in range(1, 7)
+        ]
+        tables = [
+            Table(
+                table_id=f"S1.T{i}",
+                label=f"Table {i}",
+                caption=f"Large table {i}",
+                rows=[["ColA", "ColB"], *[[f"r{r}", "99.9"] for r in range(60)]],
+                markdown_table="\n".join(
+                    ["| ColA | ColB |", "| --- | --- |", *[f"| row_{r}_metric_name | 99.{r} |" for r in range(60)]]
+                ),
+                section_id="S1",
+            )
+            for i in range(1, 5)
+        ]
+        paper = StructuredPaper(
+            paper_id="2401.00008",
+            arxiv_id="2401.00008",
+            source_url="https://arxiv.org/html/2401.00008",
+            html_url="https://arxiv.org/html/2401.00008",
+            title="Budget Test",
+            sections=[Section(section_id="S1", level=1, number="1", title="Experiments", path=["1 Experiments"], paragraphs=paras)],
+            tables=tables,
+        )
+        ukus = [
+            UnifiedKnowledgeUnit(
+                uku_id="UKU-0001",
+                category="experiment_result",
+                topic="First Group",
+                title="First",
+                summary="Summary one.",
+                detailed_points=["p1", "p2", "p3", "p4"],
+                claim_type="experimental_finding",
+                source_eku_ids=["EKU-0001"],
+                source_locs=["S1.p1", "S1.p2", "S1.p3"],
+                evidence_quotes=["quote " * 80],
+            ),
+            UnifiedKnowledgeUnit(
+                uku_id="UKU-0002",
+                category="experiment_result",
+                topic="Second Group",
+                title="Second",
+                summary="Summary two.",
+                detailed_points=["q1", "q2", "q3", "q4"],
+                claim_type="experimental_finding",
+                source_eku_ids=["EKU-0002"],
+                source_locs=["S1.p4", "S1.p5", "S1.p6"],
+                evidence_quotes=["quote " * 80],
+            ),
+        ]
+        unified = UnifiedKnowledge(paper_id="2401.00008", units=ukus)
+        planned = PlannedUnit(
+            unit_id="LU-01",
+            title="Experiments",
+            objective="Compare results",
+            depth="deep_dive",
+            primary_uku_ids=["UKU-0001", "UKU-0002"],
+            table_ids=[t.table_id for t in tables],
+            pedagogical_notes="Note",
+            source_order_rationale="Order",
+        )
+
+        # Round-robin guarantees late UKU's first source_loc (S1.p4) is included under supporting cap.
+        rr = gather_unit_materials(paper, unified, planned, max_supporting_chars=1400, max_total_chars=50000)
+        for u in rr["primary_ukus"]:
+            self.assertNotIn("source_eku_ids", u)
+        supp_locs = [p["loc_id"] for p in rr["supporting_paragraphs"]]
+        self.assertEqual(supp_locs[:2], ["S1.p1", "S1.p4"])
+
+        # Tight total cap triggers progressive trimming while retaining both primary UKUs and tables.
+        bounded = gather_unit_materials(paper, unified, planned, max_supporting_chars=8500, max_total_chars=6500)
+        self.assertLessEqual(len(json.dumps(bounded, ensure_ascii=False)), 6500)
+        self.assertEqual([u["uku_id"] for u in bounded["primary_ukus"]], ["UKU-0001", "UKU-0002"])
+        self.assertNotIn("evidence_quotes", bounded["primary_ukus"][0])
+        self.assertTrue(any("(truncated)" in t["markdown_table"] for t in bounded["tables"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,9 +112,47 @@ body.print-mode {
 }
 
 .print-mode .loc-ref-print {
-  font-size: 7.8pt;
+  font-size: 7.5pt;
   color: #4b5f7a;
-  font-weight: 500;
+  font-weight: 600;
+  vertical-align: super;
+}
+
+.print-mode .tree-toolbar,
+.print-mode .tree-caret,
+.print-mode .tree-count-badge {
+  display: none;
+}
+
+.print-mode .tree-node,
+.print-mode .tree-unit,
+.print-mode .tree-sub,
+.print-mode .tree-meta {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+.print-mode .tree-summary {
+  padding: 0.35rem 0 0.2rem;
+}
+
+.print-mode .tree-children {
+  margin-left: 0;
+  padding: 0 0 0.4rem 0.65rem;
+  border-left: 1.5pt solid #d5dfec;
+}
+
+.print-mode .tree-sub > .tree-detail,
+.print-mode .tree-meta > .tree-detail {
+  padding: 0.1rem 0 0.35rem;
+  border-top: 0;
+}
+
+.print-mode .tree-preview {
+  font-style: italic;
+  color: #374151;
 }
 
 .print-mode a {

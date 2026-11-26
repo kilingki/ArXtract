@@ -32,6 +32,56 @@
   renderMath(articleEl);
   window.__arxtractMathReady = true;
 
+  function revealNode(el) {
+    let cur = el;
+    while (cur && cur !== articleEl) {
+      if (cur.tagName === "DETAILS") {
+        cur.open = true;
+      }
+      cur = cur.parentElement;
+    }
+  }
+
+  // ---- Tree Depth & Citation ID Toolbar ----
+  const collapseAllBtn = document.getElementById("tree-collapse-all");
+  const expandSubBtn = document.getElementById("tree-expand-sub");
+  const expandAllBtn = document.getElementById("tree-expand-all");
+  const toggleLocIdsBtn = document.getElementById("toggle-loc-ids");
+  const depthBtns = [collapseAllBtn, expandSubBtn, expandAllBtn].filter(Boolean);
+
+  function setActiveDepthBtn(activeBtn) {
+    for (const btn of depthBtns) {
+      btn.classList.toggle("active", btn === activeBtn);
+    }
+  }
+
+  if (collapseAllBtn && articleEl) {
+    collapseAllBtn.addEventListener("click", () => {
+      for (const d of articleEl.querySelectorAll("details.tree-node")) d.open = false;
+      setActiveDepthBtn(collapseAllBtn);
+    });
+  }
+  if (expandSubBtn && articleEl) {
+    expandSubBtn.addEventListener("click", () => {
+      for (const d of articleEl.querySelectorAll("details.tree-meta, details.tree-sub")) d.open = false;
+      for (const d of articleEl.querySelectorAll("details.tree-unit")) d.open = true;
+      setActiveDepthBtn(expandSubBtn);
+    });
+  }
+  if (expandAllBtn && articleEl) {
+    expandAllBtn.addEventListener("click", () => {
+      for (const d of articleEl.querySelectorAll("details.tree-node")) d.open = true;
+      setActiveDepthBtn(expandAllBtn);
+    });
+  }
+  if (toggleLocIdsBtn && articleEl) {
+    toggleLocIdsBtn.addEventListener("click", () => {
+      const shown = articleEl.classList.toggle("show-loc-ids");
+      toggleLocIdsBtn.classList.toggle("active", shown);
+      toggleLocIdsBtn.setAttribute("aria-pressed", shown ? "true" : "false");
+    });
+  }
+
   // ---- TOC Drawer ----
   const tocToggle = document.getElementById("toc-toggle");
   const tocClose = document.getElementById("toc-close");
@@ -65,9 +115,23 @@
   if (tocBackdrop) tocBackdrop.addEventListener("click", closeToc);
   if (tocDrawer) {
     tocDrawer.addEventListener("click", (ev) => {
-      if (ev.target && ev.target.closest("a")) {
-        closeToc();
+      const link = ev.target && ev.target.closest("a");
+      if (!link) return;
+      const href = link.getAttribute("href") || "";
+      if (href.startsWith("#")) {
+        const target = document.getElementById(href.slice(1));
+        if (target) {
+          ev.preventDefault();
+          revealNode(target);
+          if (target.tagName === "DETAILS") {
+            target.open = true;
+          }
+          closeToc();
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+          return;
+        }
       }
+      closeToc();
     });
   }
 
@@ -101,6 +165,7 @@
     for (const m of searchHits) m.classList.remove("search-hit-active");
     hitIndex = ((idx % searchHits.length) + searchHits.length) % searchHits.length;
     const active = searchHits[hitIndex];
+    revealNode(active);
     active.classList.add("search-hit-active");
     active.scrollIntoView({ behavior: "smooth", block: "center" });
     if (searchStatus) searchStatus.textContent = `${hitIndex + 1} / ${searchHits.length}`;
@@ -306,6 +371,8 @@
     articleEl.addEventListener("click", (ev) => {
       const btn = ev.target && ev.target.closest("button.loc-ref");
       if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
       const locId = btn.getAttribute("data-loc");
       if (locId) {
         openSourceLoc(locId, btn);
