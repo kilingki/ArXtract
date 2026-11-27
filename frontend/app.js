@@ -4,6 +4,23 @@
   const filterEl = document.getElementById("paper-filter");
   const refreshBtn = document.getElementById("refresh");
 
+  const tabButtons = [...document.querySelectorAll("[data-tab]")];
+  const tabPanels = [...document.querySelectorAll("[data-tab-panel]")];
+
+  const searchForm = document.getElementById("search-form");
+  const searchQueryInput = document.getElementById("search-query-input");
+  const searchSubmitBtn = document.getElementById("search-submit");
+  const searchSortSelect = document.getElementById("search-sort");
+  const searchUseLlmInput = document.getElementById("search-use-llm");
+  const searchFeedbackEl = document.getElementById("search-feedback");
+  const searchQueryMetaEl = document.getElementById("search-query-meta");
+  const searchEffectiveQueryEl = document.getElementById("search-effective-query");
+  const searchEditQueryBtn = document.getElementById("search-edit-query-btn");
+  const searchResultsWrap = document.getElementById("search-results-wrap");
+  const searchResultsCountEl = document.getElementById("search-results-count");
+  const searchClearBtn = document.getElementById("search-clear-btn");
+  const searchResultsListEl = document.getElementById("search-results-list");
+
   const analyzeForm = document.getElementById("analyze-form");
   const arxivUrlInput = document.getElementById("arxiv-url-input");
   const analyzeSubmitBtn = document.getElementById("analyze-submit");
@@ -30,10 +47,35 @@
   let activeJobIds = new Set();
   let pollTimer = null;
 
+  let searchResults = [];
+  let searchRequestSeq = 0;
+  let searchEffectiveQuery = "";
+  let htmlCheckPending = false;
+  const htmlStatusMap = new Map();
+
+  function setStatusLine(el, text, kind) {
+    if (!el) return;
+    el.textContent = text || "";
+    el.className = kind ? `status-line status-${kind}` : "status-line";
+  }
+
   function setFeedback(text, kind) {
-    if (!feedbackEl) return;
-    feedbackEl.textContent = text || "";
-    feedbackEl.className = kind ? `status-line status-${kind}` : "status-line";
+    setStatusLine(feedbackEl, text, kind);
+  }
+
+  function setSearchFeedback(text, kind) {
+    setStatusLine(searchFeedbackEl, text, kind);
+  }
+
+  function activateTab(tabName) {
+    for (const btn of tabButtons) {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    for (const panel of tabPanels) {
+      panel.hidden = panel.dataset.tabPanel !== tabName;
+    }
   }
 
   function jobStatusBadge(status) {
@@ -43,6 +85,424 @@
     if (status === "failed") return { text: "실패", cls: "badge-fail" };
     if (status === "cancelled") return { text: "취소됨", cls: "badge-muted" };
     return { text: status || "-", cls: "badge-muted" };
+  }
+
+  function livePaperStatus(paper) {
+    const activeJob = allJobs.find(
+      (j) => j.paper_id === paper.paper_id && (j.status === "running" || j.status === "queued")
+    );
+    const savedPaper = allPapers.find((p) => p.paper_id === paper.paper_id && p.readable);
+    if (activeJob) {
+      return {
+        status: activeJob.status,
+        versionId: savedPaper ? savedPaper.version_id : paper.saved_version_id,
+      };
+    }
+    if (savedPaper) {
+      return { status: "saved", versionId: savedPaper.version_id };
+    }
+    return {
+      status: paper.library_status || "none",
+      versionId: paper.saved_version_id || null,
+    };
+  }
+
+  function htmlStatusBadge(htmlAvailable) {
+    if (htmlAvailable === true) {
+      return { text: "HTML 가능", cls: "badge-pass" };
+    }
+    if (htmlAvailable === false) {
+      return { text: "HTML 미지원", cls: "badge-fail" };
+    }
+    if (htmlCheckPending) {
+      return { text: "HTML 확인 중...", cls: "badge-muted" };
+    }
+    return { text: "HTML 미확인", cls: "badge-muted" };
+  }
+
+  function formatAuthorsPreview(authors, maxCount) {
+    if (!Array.isArray(authors) || !authors.length) return "";
+    const preview = authors.slice(0, maxCount).join(", ");
+    return authors.length > maxCount ? `${preview} 외 ${authors.length - maxCount}명` : preview;
+  }
+
+  async function submitPaperAnalysis(payload, triggerBtn, onFeedback) {
+    if (triggerBtn) triggerBtn.disabled = true;
+    if (onFeedback) onFeedback("분석 작업을 등록하는 중...", "");
+    try {
+      const res = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 202 && body.job) {
+        const j = body.job;
+        if (onFeedback) {
+          onFeedback(
+            `분석 큐에 등록했습니다 (arXiv:${j.arxiv_id} · ${j.version_id}). 순차 실행되며 진행률이 아래에 표시됩니다.`,
+            "ok"
+          );
+        }
+        await loadJobs();
+        return j;
+      }
+      if (res.status === 409) {
+        if (onFeedback) {
+          onFeedback("이미 대기 중이거나 실행 중인 작업이 있습니다.", "error");
+        }
+        await loadJobs();
+        return null;
+      }
+      if (onFeedback) {
+        onFeedback(body.detail || `요청을 처리하지 못했습니다 (HTTP ${res.status}).`, "error");
+      }
+      return null;
+    } catch (err) {
+      if (onFeedback) {
+        onFeedback(`분석 요청 실패 (${err.message}).`, "error");
+      }
+      return null;
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  function renderDiscoveryCard(paper) {
+    const li = document.createElement("li");
+    li.className = "discovery-card";
+
+    const live = livePaperStatus(paper);
+    const htmlAvailable = htmlStatusMap.has(paper.arxiv_id)
+      ? htmlStatusMap.get(paper.arxiv_id)
+      : paper.html_available;
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "card-meta-row";
+
+    const arxivPill = document.createElement("span");
+    arxivPill.className = "arxiv-pill";
+    arxivPill.textContent = `arXiv:${paper.arxiv_id}`;
+    metaRow.appendChild(arxivPill);
+
+    if (paper.published) {
+      const datePill = document.createElement("span");
+      datePill.className = "version-pill";
+      datePill.textContent = paper.published;
+      metaRow.appendChild(datePill);
+    }
+
+    if (paper.primary_category) {
+      const catPill = document.createElement("span");
+      catPill.className = "review-badge badge-muted";
+      catPill.textContent = paper.primary_category;
+      metaRow.appendChild(catPill);
+    }
+
+    const htmlBadge = htmlStatusBadge(htmlAvailable);
+    const htmlBadgeEl = document.createElement("span");
+    htmlBadgeEl.className = `review-badge ${htmlBadge.cls}`;
+    htmlBadgeEl.textContent = htmlBadge.text;
+    metaRow.appendChild(htmlBadgeEl);
+
+    if (live.status === "saved") {
+      const savedBadge = document.createElement("span");
+      savedBadge.className = "review-badge badge-pass";
+      savedBadge.textContent = "저장됨";
+      metaRow.appendChild(savedBadge);
+    } else if (live.status === "running" || live.status === "queued") {
+      const jobBadge = jobStatusBadge(live.status);
+      const jobBadgeEl = document.createElement("span");
+      jobBadgeEl.className = `review-badge ${jobBadge.cls}`;
+      jobBadgeEl.textContent = jobBadge.text;
+      metaRow.appendChild(jobBadgeEl);
+    }
+
+    li.appendChild(metaRow);
+
+    const title = document.createElement("h3");
+    title.className = "paper-card-title";
+    title.textContent = paper.title || paper.arxiv_id;
+    li.appendChild(title);
+
+    const authorLine = formatAuthorsPreview(paper.authors, 3);
+    if (authorLine) {
+      const authorsEl = document.createElement("p");
+      authorsEl.className = "paper-card-authors";
+      authorsEl.textContent = authorLine;
+      li.appendChild(authorsEl);
+    }
+
+    if (paper.summary) {
+      const absEl = document.createElement("p");
+      absEl.className = "discovery-abstract";
+      absEl.textContent = paper.summary;
+      li.appendChild(absEl);
+
+      if (paper.summary.length > 180) {
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "abstract-toggle-btn";
+        toggleBtn.textContent = "초록 더보기";
+        toggleBtn.setAttribute("aria-expanded", "false");
+        toggleBtn.addEventListener("click", () => {
+          const expanded = absEl.classList.toggle("expanded");
+          toggleBtn.textContent = expanded ? "접기" : "초록 더보기";
+          toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        });
+        li.appendChild(toggleBtn);
+      }
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "card-actions";
+
+    if (live.status === "saved") {
+      const pid = encodeURIComponent(paper.paper_id);
+      const vq = live.versionId ? `?version=${encodeURIComponent(live.versionId)}` : "";
+      const readLink = document.createElement("a");
+      readLink.className = "action-btn primary";
+      readLink.href = `/papers/${pid}${vq}`;
+      readLink.textContent = "읽기";
+      actions.appendChild(readLink);
+
+      if (htmlAvailable === false) {
+        const disabledBtn = document.createElement("button");
+        disabledBtn.type = "button";
+        disabledBtn.className = "btn-html-unsupported";
+        disabledBtn.disabled = true;
+        disabledBtn.textContent = "HTML 미지원";
+        actions.appendChild(disabledBtn);
+      } else {
+        const reRunBtn = document.createElement("button");
+        reRunBtn.type = "button";
+        reRunBtn.textContent = "새 버전 분석";
+        reRunBtn.addEventListener("click", () =>
+          submitPaperAnalysis(
+            { arxiv_url: paper.arxiv_id, new_version: true },
+            reRunBtn,
+            setSearchFeedback
+          )
+        );
+        actions.appendChild(reRunBtn);
+      }
+    } else if (live.status === "running" || live.status === "queued") {
+      const busyBtn = document.createElement("button");
+      busyBtn.type = "button";
+      busyBtn.disabled = true;
+      busyBtn.textContent = live.status === "running" ? "분석 중" : "대기 중";
+      actions.appendChild(busyBtn);
+    } else if (htmlAvailable === false) {
+      const unsupportedBtn = document.createElement("button");
+      unsupportedBtn.type = "button";
+      unsupportedBtn.className = "btn-html-unsupported";
+      unsupportedBtn.disabled = true;
+      unsupportedBtn.textContent = "HTML 미지원";
+      actions.appendChild(unsupportedBtn);
+    } else {
+      const analyzeBtn = document.createElement("button");
+      analyzeBtn.type = "button";
+      analyzeBtn.className = "primary";
+      analyzeBtn.textContent = "분석 요청";
+      analyzeBtn.addEventListener("click", () =>
+        submitPaperAnalysis(
+          { arxiv_url: paper.arxiv_id },
+          analyzeBtn,
+          setSearchFeedback
+        )
+      );
+      actions.appendChild(analyzeBtn);
+    }
+
+    const absLink = document.createElement("a");
+    absLink.className = "action-btn";
+    absLink.href = paper.abs_url;
+    absLink.target = "_blank";
+    absLink.rel = "noopener noreferrer";
+    absLink.textContent = "arXiv 원문";
+    actions.appendChild(absLink);
+
+    li.appendChild(actions);
+    return li;
+  }
+
+  function renderSearchResults() {
+    if (!searchResultsWrap || !searchResultsListEl || !searchResultsCountEl) return;
+
+    if (searchQueryMetaEl && searchEffectiveQueryEl) {
+      if (searchEffectiveQuery) {
+        searchQueryMetaEl.hidden = false;
+        searchEffectiveQueryEl.textContent = searchEffectiveQuery;
+      } else {
+        searchQueryMetaEl.hidden = true;
+        searchEffectiveQueryEl.textContent = "";
+      }
+    }
+
+    if (!searchResults.length) {
+      searchResultsWrap.hidden = true;
+      searchResultsListEl.textContent = "";
+      searchResultsCountEl.textContent = "";
+      return;
+    }
+
+    searchResultsWrap.hidden = false;
+    searchResultsCountEl.textContent = `검색 결과 ${searchResults.length}편`;
+    searchResultsListEl.textContent = "";
+    for (const paper of searchResults) {
+      searchResultsListEl.appendChild(renderDiscoveryCard(paper));
+    }
+  }
+
+  function clearSearchResults() {
+    searchRequestSeq += 1;
+    searchResults = [];
+    searchEffectiveQuery = "";
+    htmlCheckPending = false;
+    setSearchFeedback("", "");
+    renderSearchResults();
+  }
+
+  async function fetchHtmlStatuses(arxivIds, seq) {
+    const missing = arxivIds.filter((id) => {
+      const val = htmlStatusMap.get(id);
+      return val !== true && val !== false;
+    });
+    if (!missing.length) {
+      htmlCheckPending = false;
+      renderSearchResults();
+      return;
+    }
+
+    htmlCheckPending = true;
+    renderSearchResults();
+    try {
+      const res = await fetch("/api/search/html-status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({ arxiv_ids: missing }),
+      });
+      if (seq !== searchRequestSeq) return;
+      if (res.ok) {
+        const data = await res.json();
+        const statuses = data && typeof data.statuses === "object" ? data.statuses : {};
+        for (const [id, avail] of Object.entries(statuses)) {
+          if (avail === true || avail === false) {
+            htmlStatusMap.set(id, avail);
+          }
+        }
+      }
+    } catch (_err) {
+      // Non-fatal: card remains actionable with "HTML 미확인".
+    } finally {
+      if (seq === searchRequestSeq) {
+        htmlCheckPending = false;
+        renderSearchResults();
+      }
+    }
+  }
+
+  async function runPaperSearch(event) {
+    event.preventDefault();
+    if (!searchQueryInput || !searchSubmitBtn) return;
+
+    const query = searchQueryInput.value.trim();
+    if (!query) {
+      setSearchFeedback("검색어 또는 arXiv ID를 입력해 주세요.", "error");
+      return;
+    }
+
+    const seq = ++searchRequestSeq;
+    const sort = searchSortSelect ? searchSortSelect.value : "relevance";
+    const useLlm = !searchUseLlmInput || searchUseLlmInput.checked ? "auto" : "off";
+
+    searchSubmitBtn.disabled = true;
+    htmlCheckPending = false;
+    setSearchFeedback(
+      "논문을 검색하는 중... (자연어 AI 변환 시 로컬 모델 로드로 최대 1분 정도 걸릴 수 있습니다)",
+      ""
+    );
+
+    try {
+      const params = new URLSearchParams({
+        q: query,
+        sort,
+        limit: "8",
+        use_llm: useLlm,
+      });
+      const res = await fetch(`/api/search?${params.toString()}`, { cache: "no-store" });
+      if (seq !== searchRequestSeq) return;
+
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        searchResults = [];
+        searchEffectiveQuery = "";
+        renderSearchResults();
+        setSearchFeedback(body.detail || `검색하지 못했습니다 (HTTP ${res.status}).`, "error");
+        return;
+      }
+
+      searchResults = Array.isArray(body.results) ? body.results : [];
+      searchEffectiveQuery = body.effective_query || "";
+      for (const item of searchResults) {
+        if (item.html_available === true || item.html_available === false) {
+          htmlStatusMap.set(item.arxiv_id, item.html_available);
+        }
+      }
+
+      if (!searchResults.length) {
+        if (body.llm_skipped_reason === "job_running" && !searchEffectiveQuery) {
+          setSearchFeedback(
+            "현재 논문 분석 작업이 GPU를 사용 중이라 한국어 자동 변환을 건너뛰었습니다. 영문 키워드로 검색하거나 분석 완료 후 다시 시도해 주세요.",
+            "error"
+          );
+        } else if (body.llm_skipped_reason === "llm_unavailable" && !searchEffectiveQuery) {
+          setSearchFeedback(
+            "로컬 LLM에 연결할 수 없어 한국어 쿼리를 변환하지 못했습니다. 영문 키워드로 검색해 주세요.",
+            "error"
+          );
+        } else {
+          setSearchFeedback("일치하는 arXiv 논문을 찾지 못했습니다. 키워드를 조금 넓혀 보세요.", "");
+        }
+        renderSearchResults();
+        return;
+      }
+
+      let msg = `${searchResults.length}편의 논문을 찾았습니다.`;
+      if (body.llm_skipped_reason === "job_running") {
+        msg += " (분석 작업 실행 중으로 AI 쿼리 변환은 생략됨)";
+      } else if (body.llm_skipped_reason === "llm_unavailable") {
+        msg += " (로컬 LLM 미연결로 키워드 직접 검색 수행)";
+      } else if (body.fallback_used) {
+        msg += " (완화된 검색식으로 재조회)";
+      }
+      setSearchFeedback(msg, "ok");
+      renderSearchResults();
+
+      const idsToCheck = searchResults
+        .filter((item) => {
+          const cached = htmlStatusMap.has(item.arxiv_id)
+            ? htmlStatusMap.get(item.arxiv_id)
+            : item.html_available;
+          return cached !== true && cached !== false;
+        })
+        .map((item) => item.arxiv_id);
+      if (idsToCheck.length) {
+        fetchHtmlStatuses(idsToCheck, seq);
+      }
+    } catch (err) {
+      if (seq !== searchRequestSeq) return;
+      searchResults = [];
+      searchEffectiveQuery = "";
+      renderSearchResults();
+      setSearchFeedback(`검색 요청 실패 (${err.message}).`, "error");
+    } finally {
+      if (seq === searchRequestSeq) {
+        searchSubmitBtn.disabled = false;
+      }
+    }
   }
 
   function renderJobs() {
@@ -210,6 +670,9 @@
       allJobs = nextJobs;
       activeJobIds = nextActive;
       renderJobs();
+      if (searchResults.length) {
+        renderSearchResults();
+      }
       scheduleJobPoll();
       if (finishedJob) {
         loadPapers();
@@ -323,41 +786,16 @@
       return;
     }
 
-    analyzeSubmitBtn.disabled = true;
-    setFeedback("분석 작업을 등록하는 중...", "");
-    try {
-      const payload = {
-        arxiv_url: rawUrl,
-        new_version: Boolean(newVersionInput && newVersionInput.checked),
-        label: labelInput ? labelInput.value.trim() || null : null,
-        force: Boolean(forceInput && forceInput.checked),
-      };
-      const res = await fetch("/api/jobs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        cache: "no-store",
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (res.status === 202 && body.job) {
-        const j = body.job;
-        arxivUrlInput.value = "";
-        if (labelInput) labelInput.value = "";
-        setFeedback(
-          `분석 큐에 등록했습니다 (arXiv:${j.arxiv_id} · ${j.version_id}). 순차 실행되며 진행률이 아래에 표시됩니다.`,
-          "ok"
-        );
-        await loadJobs();
-      } else if (res.status === 409) {
-        setFeedback("이미 대기 중이거나 실행 중인 작업이 있습니다.", "error");
-        await loadJobs();
-      } else {
-        setFeedback(body.detail || `요청을 처리하지 못했습니다 (HTTP ${res.status}).`, "error");
-      }
-    } catch (err) {
-      setFeedback(`분석 요청 실패 (${err.message}).`, "error");
-    } finally {
-      analyzeSubmitBtn.disabled = false;
+    const payload = {
+      arxiv_url: rawUrl,
+      new_version: Boolean(newVersionInput && newVersionInput.checked),
+      label: labelInput ? labelInput.value.trim() || null : null,
+      force: Boolean(forceInput && forceInput.checked),
+    };
+    const job = await submitPaperAnalysis(payload, analyzeSubmitBtn, setFeedback);
+    if (job) {
+      arxivUrlInput.value = "";
+      if (labelInput) labelInput.value = "";
     }
   }
 
@@ -406,7 +844,7 @@
       empty.className = "paper-card";
       empty.textContent = allPapers.length
         ? "검색 조건에 맞는 논문이 없습니다."
-        : "저장된 논문이 없습니다. PC에서 arxtract run으로 논문을 먼저 분석해 주세요.";
+        : "저장된 논문이 없습니다. 위에서 논문을 검색하거나 arXiv URL을 입력해 주세요.";
       listEl.appendChild(empty);
       return;
     }
@@ -475,8 +913,7 @@
       if (paper.authors && paper.authors.length) {
         const authors = document.createElement("p");
         authors.className = "paper-card-authors";
-        const preview = paper.authors.slice(0, 4).join(", ");
-        authors.textContent = paper.authors.length > 4 ? `${preview} 외 ${paper.authors.length - 4}명` : preview;
+        authors.textContent = formatAuthorsPreview(paper.authors, 4);
         li.appendChild(authors);
       }
 
@@ -563,6 +1000,9 @@
       allPapers = Array.isArray(data.papers) ? data.papers : [];
       statusEl.textContent = `총 ${allPapers.length}편`;
       render();
+      if (searchResults.length) {
+        renderSearchResults();
+      }
     } catch (err) {
       statusEl.textContent = `목록을 불러오지 못했습니다 (${err.message}). 서버 연결을 확인해 주세요.`;
     } finally {
@@ -570,6 +1010,26 @@
     }
   }
 
+  for (const btn of tabButtons) {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.tab) {
+        activateTab(btn.dataset.tab);
+      }
+    });
+  }
+  if (searchForm) {
+    searchForm.addEventListener("submit", runPaperSearch);
+  }
+  if (searchEditQueryBtn && searchQueryInput) {
+    searchEditQueryBtn.addEventListener("click", () => {
+      if (!searchEffectiveQuery) return;
+      searchQueryInput.value = searchEffectiveQuery;
+      searchQueryInput.focus();
+    });
+  }
+  if (searchClearBtn) {
+    searchClearBtn.addEventListener("click", clearSearchResults);
+  }
   if (analyzeForm) {
     analyzeForm.addEventListener("submit", submitJob);
   }

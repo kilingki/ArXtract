@@ -29,6 +29,7 @@ from arxtract.storage import PaperStore
 from arxtract.web.app import DEFAULT_FRONTEND_DIR, create_app
 from arxtract.web.services.assets import AssetFetchError
 from arxtract.web.services.pdf import PdfRendererUnavailableError
+from arxtract.web.services.search import PaperSearchService, SearchResponse, SearchResultItem, SearchUpstreamError
 
 
 class _FakeAssetFetcher:
@@ -748,7 +749,11 @@ class TestWebPWA(unittest.TestCase):
                 r_index = client.get("/")
                 self.assertEqual(r_index.status_code, 200)
                 self.assertEqual(r_index.headers.get("cache-control"), "no-cache")
-                self.assertIn("/static/app.js?v=2", r_index.text)
+                self.assertIn("/static/app.js?v=3", r_index.text)
+                self.assertIn('id="tab-btn-search"', r_index.text)
+                self.assertIn('class="mode-tab active"', r_index.text)
+                self.assertIn('id="search-form"', r_index.text)
+                self.assertIn('data-tab-panel="url"\n          hidden', r_index.text)
                 self.assertEqual(client.get("/static/app.js").headers.get("cache-control"), "no-cache")
                 self.assertNotEqual(
                     client.get("/static/vendor/katex/katex.min.css").headers.get("cache-control"),
@@ -873,6 +878,97 @@ class TestWebPWA(unittest.TestCase):
             self.assertIn('<details class="tree-node tree-unit" id="sec-2" open="">', print_html)
             self.assertIn('<details class="tree-node tree-sub" id="sec-3" open="">', print_html)
             self.assertIn('class="loc-ref loc-ref-print">[1]</span>', print_html)
+
+    def test_search_api_endpoints_and_validation(self) -> None:
+        class _StubSearchService(PaperSearchService):
+            def __init__(self, data_dir: Path) -> None:
+                from arxtract.config import AppConfig
+                from arxtract.web.services.jobs import JobQueueService
+                from arxtract.web.services.library import PaperLibrary
+
+                super().__init__(
+                    config=AppConfig(),
+                    library=PaperLibrary(data_dir),
+                    jobs=JobQueueService(data_dir),
+                )
+
+            def search(self, query: str, *, sort: str = "relevance", limit: int = 8, use_llm: str = "auto"):
+                if query.strip() == "upstream-error":
+                    raise SearchUpstreamError("arXiv API rate limited")
+                if not query.strip():
+                    return super().search(query, sort=sort, limit=limit, use_llm=use_llm)
+                return SearchResponse(
+                    query=query,
+                    effective_query='all:"bayesian optimization"',
+                    query_mode="llm_translated",
+                    translated_keywords=["bayesian optimization"],
+                    results=[
+                        SearchResultItem(
+                            arxiv_id="2602.07904",
+                            paper_id="2602.07904",
+                            title="Bayesian LLM Paper",
+                            authors=["Giang Ngo"],
+                            summary="Test summary.",
+                            published="2026-02-09",
+                            primary_category="cs.LG",
+                            categories=["cs.LG"],
+                            abs_url="https://arxiv.org/abs/2602.07904",
+                            html_url="https://arxiv.org/html/2602.07904",
+                            pdf_url="https://arxiv.org/pdf/2602.07904",
+                            library_status="none",
+                            html_available=None,
+                        )
+                    ],
+                )
+
+            def check_html_statuses(self, arxiv_ids):
+                # Keep real ID validation while returning deterministic statuses.
+                from arxtract.arxiv_html import is_valid_arxiv_id
+                from arxtract.web.services.search import InvalidSearchQueryError
+
+                for aid in arxiv_ids:
+                    if not is_valid_arxiv_id(aid):
+                        raise InvalidSearchQueryError(f"Invalid arXiv identifier: {aid!r}")
+                return {aid: (aid == "2602.07904") for aid in arxiv_ids}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            app = create_app(
+                data_dir,
+                frontend_dir=DEFAULT_FRONTEND_DIR,
+                search_service=_StubSearchService(data_dir),
+            )
+            with TestClient(app) as client:
+                r_ok = client.get("/api/search", params={"q": "베이지안 최적화"})
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertEqual(r_ok.headers["cache-control"], "no-store")
+                body = r_ok.json()
+                self.assertEqual(body["query_mode"], "llm_translated")
+                self.assertEqual(body["results"][0]["arxiv_id"], "2602.07904")
+
+                r_empty = client.get("/api/search", params={"q": "   "})
+                self.assertEqual(r_empty.status_code, 400)
+                self.assertEqual(r_empty.headers["cache-control"], "no-store")
+
+                r_up = client.get("/api/search", params={"q": "upstream-error"})
+                self.assertEqual(r_up.status_code, 502)
+
+                r_html = client.post(
+                    "/api/search/html-status",
+                    json={"arxiv_ids": ["2602.07904", "9999.99999"]},
+                )
+                self.assertEqual(r_html.status_code, 200)
+                self.assertEqual(r_html.headers["cache-control"], "no-store")
+                self.assertEqual(
+                    r_html.json(),
+                    {"statuses": {"2602.07904": True, "9999.99999": False}},
+                )
+
+                r_bad_id = client.post(
+                    "/api/search/html-status",
+                    json={"arxiv_ids": ["https://evil.example/ssrf"]},
+                )
+                self.assertEqual(r_bad_id.status_code, 400)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@
     <title>ArXtract</title>
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="icon" href="/static/icon-192.png" type="image/png">
-    <link rel="stylesheet" href="/static/styles.css?v=2">
-    <script src="/static/app.js?v=2" defer></script>
+    <link rel="stylesheet" href="/static/styles.css?v=3">
+    <script src="/static/app.js?v=3" defer></script>
   </head>
   <body>
     <main class="library-main">
@@ -21,44 +21,124 @@
       </header>
 
       <section class="analyze-section" aria-labelledby="analyze-heading">
-        <h2 id="analyze-heading" class="section-title">새 논문 분석</h2>
-        <form id="analyze-form" class="analyze-form">
-          <div class="analyze-row">
-            <label for="arxiv-url-input" class="sr-only">arXiv URL 또는 ID</label>
-            <input
-              id="arxiv-url-input"
-              type="text"
-              placeholder="arXiv URL 또는 ID (예: 1706.03762)"
-              autocomplete="off"
-              required
-            >
-            <button id="analyze-submit" type="submit" class="primary">분석 요청</button>
+        <div class="analyze-section-top">
+          <h2 id="analyze-heading" class="section-title">논문 찾기 · 분석</h2>
+          <div class="mode-tabs" role="tablist" aria-label="논문 추가 방식">
+            <button
+              type="button"
+              id="tab-btn-search"
+              class="mode-tab active"
+              role="tab"
+              aria-selected="true"
+              aria-controls="tab-panel-search"
+              data-tab="search"
+            >자연어 검색</button>
+            <button
+              type="button"
+              id="tab-btn-url"
+              class="mode-tab"
+              role="tab"
+              aria-selected="false"
+              aria-controls="tab-panel-url"
+              data-tab="url"
+            >URL · ID 입력</button>
           </div>
-          <details class="analyze-options">
-            <summary>고급 옵션</summary>
-            <div class="analyze-options-body">
-              <label class="checkbox-row">
-                <input id="analyze-new-version" type="checkbox">
-                <span>새 버전으로 분석</span>
+        </div>
+
+        <div
+          id="tab-panel-search"
+          class="mode-panel"
+          role="tabpanel"
+          aria-labelledby="tab-btn-search"
+          data-tab-panel="search"
+        >
+          <form id="search-form" class="analyze-form">
+            <div class="analyze-row">
+              <label for="search-query-input" class="sr-only">논문 주제 또는 질문 검색</label>
+              <input
+                id="search-query-input"
+                type="search"
+                placeholder="주제, 질문 또는 arXiv ID (예: LLM 베이지안 최적화)"
+                autocomplete="off"
+                required
+              >
+              <button id="search-submit" type="submit" class="primary">검색</button>
+            </div>
+            <div class="search-controls-row">
+              <label class="select-option-row">
+                <span>정렬</span>
+                <select id="search-sort" class="compact-select" aria-label="검색 정렬 기준">
+                  <option value="relevance" selected>관련도순</option>
+                  <option value="submittedDate">최신순</option>
+                </select>
               </label>
-              <label class="text-option-row">
-                <span>버전 라벨</span>
-                <input
-                  id="analyze-label"
-                  type="text"
-                  placeholder="버전 라벨 (예: P1-A)"
-                  maxlength="60"
-                  autocomplete="off"
-                >
-              </label>
               <label class="checkbox-row">
-                <input id="analyze-force" type="checkbox">
-                <span>기존 캐시 무시하고 처음부터 재실행</span>
+                <input id="search-use-llm" type="checkbox" checked>
+                <span>자연어 AI 쿼리 변환</span>
               </label>
             </div>
-          </details>
-        </form>
-        <p id="analyze-feedback" class="status-line" role="status"></p>
+          </form>
+          <p id="search-feedback" class="status-line" role="status"></p>
+          <div id="search-query-meta" class="search-query-meta" hidden>
+            <span class="search-query-label">arXiv 쿼리:</span>
+            <code id="search-effective-query" class="search-effective-query"></code>
+            <button type="button" id="search-edit-query-btn" class="small-btn">쿼리 편집</button>
+          </div>
+          <div id="search-results-wrap" class="search-results-wrap" hidden>
+            <div class="search-results-header">
+              <span id="search-results-count" class="status-line"></span>
+              <button type="button" id="search-clear-btn" class="small-btn">결과 닫기</button>
+            </div>
+            <ul id="search-results-list" class="search-results-list"></ul>
+          </div>
+        </div>
+
+        <div
+          id="tab-panel-url"
+          class="mode-panel"
+          role="tabpanel"
+          aria-labelledby="tab-btn-url"
+          data-tab-panel="url"
+          hidden
+        >
+          <form id="analyze-form" class="analyze-form">
+            <div class="analyze-row">
+              <label for="arxiv-url-input" class="sr-only">arXiv 또는 alphaXiv URL이나 ID</label>
+              <input
+                id="arxiv-url-input"
+                type="text"
+                placeholder="arXiv / alphaXiv URL 또는 ID (예: 1706.03762)"
+                autocomplete="off"
+                required
+              >
+              <button id="analyze-submit" type="submit" class="primary">분석 요청</button>
+            </div>
+            <details class="analyze-options">
+              <summary>고급 옵션</summary>
+              <div class="analyze-options-body">
+                <label class="checkbox-row">
+                  <input id="analyze-new-version" type="checkbox">
+                  <span>새 버전으로 분석</span>
+                </label>
+                <label class="text-option-row">
+                  <span>버전 라벨</span>
+                  <input
+                    id="analyze-label"
+                    type="text"
+                    placeholder="버전 라벨 (예: P1-A)"
+                    maxlength="60"
+                    autocomplete="off"
+                  >
+                </label>
+                <label class="checkbox-row">
+                  <input id="analyze-force" type="checkbox">
+                  <span>기존 캐시 무시하고 처음부터 재실행</span>
+                </label>
+              </div>
+            </details>
+          </form>
+          <p id="analyze-feedback" class="status-line" role="status"></p>
+        </div>
       </section>
 
       <section id="jobs-section" class="jobs-section" aria-labelledby="jobs-heading" hidden>
@@ -77,7 +157,7 @@
         <input
           id="paper-filter"
           type="search"
-          placeholder="논문 제목, arXiv ID, 저자 검색..."
+          placeholder="저장된 논문 제목, arXiv ID, 저자 필터..."
           autocomplete="off"
         >
         <p id="library-status" class="status-line" role="status"></p>
