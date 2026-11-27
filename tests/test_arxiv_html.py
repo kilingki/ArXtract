@@ -13,6 +13,7 @@ from arxtract.arxiv_html import (
     ArxivInputError,
     ArxivParseError,
     fetch_arxiv_html,
+    is_valid_arxiv_id,
     parse_arxiv_html,
     parse_arxiv_url,
 )
@@ -34,6 +35,21 @@ class TestArxivHtml(unittest.TestCase):
             parse_arxiv_url("hep-th/9901001"),
             ("hep-th/9901001", "hep-th_9901001", "https://arxiv.org/html/hep-th/9901001"),
         )
+        self.assertEqual(
+            parse_arxiv_url("https://www.alphaxiv.org/overview/2602.07904.md"),
+            ("2602.07904", "2602.07904", "https://arxiv.org/html/2602.07904"),
+        )
+        self.assertEqual(
+            parse_arxiv_url("https://alphaxiv.org/abs/1706.03762.md"),
+            ("1706.03762", "1706.03762", "https://arxiv.org/html/1706.03762"),
+        )
+        self.assertEqual(
+            parse_arxiv_url("https://alphaxiv.org/pdf/1706.03762v7.pdf"),
+            ("1706.03762v7", "1706.03762v7", "https://arxiv.org/html/1706.03762v7"),
+        )
+        self.assertTrue(is_valid_arxiv_id("1706.03762"))
+        self.assertTrue(is_valid_arxiv_id("hep-th/9901001"))
+        self.assertFalse(is_valid_arxiv_id("not-an-id"))
 
     def test_parse_arxiv_url_rejects_invalid(self) -> None:
         for bad in ("", "https://example.com/abs/1706.03762", "not-an-arxiv-id"):

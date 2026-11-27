@@ -57,8 +57,13 @@ def _is_valid_arxiv_id(candidate: str) -> bool:
     return bool(_NEW_ID_RE.match(candidate) or _OLD_ID_RE.match(candidate))
 
 
+def is_valid_arxiv_id(candidate: str) -> bool:
+    """Return True if candidate matches a supported modern or legacy arXiv ID."""
+    return _is_valid_arxiv_id(candidate.strip())
+
+
 def parse_arxiv_url(url_or_id: str) -> tuple[str, str, str]:
-    """Parse an arXiv URL or identifier into (arxiv_id, paper_id, html_url)."""
+    """Parse an arXiv or alphaXiv URL or identifier into (arxiv_id, paper_id, html_url)."""
     raw = url_or_id.strip()
     if not raw:
         raise ArxivInputError("Empty arXiv URL or identifier")
@@ -66,14 +71,23 @@ def parse_arxiv_url(url_or_id: str) -> tuple[str, str, str]:
     if "://" in raw:
         parts = urlsplit(raw)
         host = (parts.hostname or "").lower()
-        if host not in {"arxiv.org", "www.arxiv.org", "ar5iv.org", "ar5iv.labs.arxiv.org"}:
+        if host not in {
+            "arxiv.org",
+            "www.arxiv.org",
+            "ar5iv.org",
+            "ar5iv.labs.arxiv.org",
+            "alphaxiv.org",
+            "www.alphaxiv.org",
+        }:
             raise ArxivInputError(f"Unsupported host for arXiv URL: {host!r}")
         path = parts.path.strip("/")
-        for prefix in ("abs/", "html/", "pdf/"):
+        for prefix in ("abs/", "html/", "pdf/", "overview/"):
             if path.startswith(prefix):
                 arxiv_id = path[len(prefix) :]
                 if prefix == "pdf/" and arxiv_id.endswith(".pdf"):
                     arxiv_id = arxiv_id[:-4]
+                elif prefix in {"abs/", "overview/"} and arxiv_id.endswith(".md"):
+                    arxiv_id = arxiv_id[:-3]
                 break
         else:
             raise ArxivInputError(f"Unrecognized arXiv URL path: {parts.path!r}")
