@@ -225,6 +225,20 @@ class JobQueueService:
                     return job.job_id
             return None
 
+    def has_running_job(self) -> bool:
+        """Return True if any pipeline job is currently running on the local worker."""
+        with self._lock:
+            return any(job.status == "running" for job in self._jobs)
+
+    def active_paper_statuses(self) -> dict[str, tuple[str, str]]:
+        """Return `{paper_id: (status, job_id)}` for all queued or running jobs."""
+        with self._lock:
+            return {
+                job.paper_id: (job.status, job.job_id)
+                for job in self._jobs
+                if job.status in _ACTIVE_STATUSES
+            }
+
     def submit_job(
         self,
         arxiv_input: str,

@@ -43,6 +43,11 @@ from arxtract.web.services.pdf import (
     PdfRenderError,
 )
 from arxtract.web.services.render import render_offline_html, render_reader_html
+from arxtract.web.services.search import (
+    InvalidSearchQueryError,
+    PaperSearchService,
+    SearchUpstreamError,
+)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_FRONTEND_DIR = ROOT_DIR / "frontend"
@@ -74,6 +79,14 @@ class CreateJobRequest(BaseModel):
     force: bool = False
 
 
+class HtmlStatusRequest(BaseModel):
+    """Request payload for checking arXiv HTML availability across search results."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    arxiv_ids: list[str]
+
+
 async def _handle_domain_error(_request: Request, exc: Exception) -> JSONResponse:
     status, code = _ERROR_MAP[type(exc)]
     return JSONResponse({"detail": code}, status_code=status, headers=PRIVATE_HEADERS)
@@ -93,6 +106,14 @@ async def _handle_duplicate_job_error(_request: Request, exc: DuplicateJobError)
 
 async def _handle_job_conflict_error(_request: Request, exc: JobConflictError) -> JSONResponse:
     return JSONResponse({"detail": exc.code}, status_code=409, headers=PRIVATE_HEADERS)
+
+
+async def _handle_invalid_search_error(_request: Request, exc: InvalidSearchQueryError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=400, headers=PRIVATE_HEADERS)
+
+
+async def _handle_search_upstream_error(_request: Request, exc: SearchUpstreamError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=502, headers=PRIVATE_HEADERS)
 
 
 def _safe_title_stem(title: str, paper_id: str) -> str:
@@ -117,6 +138,7 @@ def create_app(
     asset_fetcher: AssetFetcher | None = None,
     pdf_renderer: PdfRenderer | None = None,
     pipeline_runner: PipelineRunner | None = None,
+    search_service: PaperSearchService | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app serving the PWA UI, job queue, and paper exports."""
     resolved_data = Path(data_dir)
@@ -126,6 +148,11 @@ def create_app(
     asset_service = AssetService(resolved_data, fetcher=asset_fetcher)
     pdf_service = PdfExportService(resolved_frontend, asset_service, renderer=pdf_renderer)
     job_service = JobQueueService(resolved_data, config=config, runner=pipeline_runner)
+    resolved_search = (
+        search_service
+        if search_service is not None
+        else PaperSearchService(config=job_service.config, library=library, jobs=job_service)
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -140,6 +167,7 @@ def create_app(
     app.state.assets = asset_service
     app.state.pdf = pdf_service
     app.state.jobs = job_service
+    app.state.search = resolved_search
     app.state.frontend_dir = resolved_frontend
 
     for exc_type in _ERROR_MAP:
@@ -147,6 +175,8 @@ def create_app(
     app.add_exception_handler(InvalidJobRequestError, _handle_invalid_job_error)
     app.add_exception_handler(DuplicateJobError, _handle_duplicate_job_error)
     app.add_exception_handler(JobConflictError, _handle_job_conflict_error)
+    app.add_exception_handler(InvalidSearchQueryError, _handle_invalid_search_error)
+    app.add_exception_handler(SearchUpstreamError, _handle_search_upstream_error)
 
     @app.middleware("http")
     async def _static_revalidation_headers(request: Request, call_next):
@@ -161,6 +191,27 @@ def create_app(
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/api/search")
+    async def search_papers(
+        q: str = "",
+        sort: str = "relevance",
+        limit: int = 8,
+        use_llm: str = "auto",
+    ) -> JSONResponse:
+        payload = await run_in_threadpool(
+            resolved_search.search,
+            q,
+            sort=sort,
+            limit=limit,
+            use_llm=use_llm,
+        )
+        return JSONResponse(payload.model_dump(mode="json"), headers=PRIVATE_HEADERS)
+
+    @app.post("/api/search/html-status")
+    async def check_search_html_status(req: HtmlStatusRequest) -> JSONResponse:
+        statuses = await run_in_threadpool(resolved_search.check_html_statuses, req.arxiv_ids)
+        return JSONResponse({"statuses": statuses}, headers=PRIVATE_HEADERS)
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
