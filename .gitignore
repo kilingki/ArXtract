@@ -1,15 +1,60 @@
-# Private paper artifacts, design docs, and local working notes
+# Private paper artifacts and runtime data
 /data/
-/docs/
 /local/
 
-# Environment configuration & secrets
+# Design docs, roadmaps, architecture notes, and scratchpads
+/docs/
+/design/
+/plans/
+/notes/
+/scratch/
+*.plan.md
+*.design.md
+*.notes.md
+
+# AI agent instructions and local tool state
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.claude/
+.cursor/
+.gemini/
+.codex/
+.aider*
+
+# Environment configuration, local overrides, secrets, and keys
 .env
 .env.*
 !.env.example
+*.local
+*.local.*
+config.local.*
+settings.local.*
+secrets/
+credentials/
+*.secret
+*.secrets.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+*.keystore
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+
+# Local exports and database files
+*.pdf
+*.db
+*.sqlite
+*.sqlite3
 
 # Python environments, build artifacts, and caches
 /.venv/
+.venv/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -19,8 +64,16 @@ build/
 dist/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
 
-# Logs and OS metadata
+# IDE, editor, logs, and OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
 *.log
 .DS_Store
 Thumbs.db
